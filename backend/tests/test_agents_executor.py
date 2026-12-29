@@ -10,11 +10,13 @@ Pattern:
   - We patch `_provider_for` and pass our fake MCP into AgentExecutor.
 """
 import uuid
+from copy import deepcopy
 from typing import AsyncIterator
 from unittest.mock import patch
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.orm.attributes import set_committed_value
 
 from app.agents.mcp.client import MCPRegistry, ToolHandle
 from app.agents.models.agent import Agent
@@ -27,6 +29,7 @@ from app.agents.providers.base import (
     Usage,
 )
 from app.agents.runtime.executor import AgentExecutor, ExecutorEvent
+from app.agents.services import conversation_service
 
 
 pytestmark = pytest.mark.asyncio
@@ -45,10 +48,12 @@ class _ScriptedProvider(LLMProvider):
     def __init__(self, turns: list[list[ChatChunk]]):
         super().__init__(api_key="x")
         self._turns = list(turns)
+        self.requests = []
 
     async def chat_stream(  # type: ignore[override]
         self, messages, *, model, tools=None, temperature=0.4, max_tokens=None
     ) -> AsyncIterator[ChatChunk]:
+        self.requests.append(deepcopy(messages))
         if not self._turns:
             # No more scripted turns — emit a generic finish.
             yield ChatChunk(type="finish", finish_reason="stop")
@@ -160,7 +165,8 @@ async def test_usage_row_recorded(session, test_user, test_agent, test_conversat
     assert float(rows[0].cost_usd) > 0
 
 
-async def test_tool_call_dispatch_and_result_persisted(session, test_user, test_agent, test_conversation):
+@pytest.mark.parametrize("signature", [None, "opaque-signature+/=="])
+async def test_tool_call_dispatch_and_result_persisted(session, test_user, test_agent, test_conversation, signature):
     """LLM emits a tool call; executor runs it via fake MCP and feeds the
     result back; second turn returns a plain answer."""
     tools = [ToolHandle(server="securo", name="list_accounts", description="d", parameters={"type": "object"})]
@@ -173,7 +179,7 @@ async def test_tool_call_dispatch_and_result_persisted(session, test_user, test_
         [
             ChatChunk(type="tool_call_start", tool_call_id="t1", tool_name="securo__list_accounts"),
             ChatChunk(type="tool_call_args_delta", tool_call_id="t1", args_delta="{}"),
-            ChatChunk(type="tool_call_end", tool_call_id="t1"),
+            ChatChunk(type="tool_call_end", tool_call_id="t1", thought_signature=signature),
             ChatChunk(type="usage", usage=Usage(input_tokens=20, output_tokens=5)),
             ChatChunk(type="finish", finish_reason="tool_calls"),
         ],
@@ -219,6 +225,24 @@ async def test_tool_call_dispatch_and_result_persisted(session, test_user, test_
         select(LlmUsage).where(LlmUsage.conversation_id == test_conversation.id)
     )).scalars().all()
     assert len(usage_rows) == 2
+
+    saved_call = msgs[1].tool_calls[0]
+    if signature is None:
+        assert "thought_signature" not in saved_call
+    else:
+        assert saved_call["thought_signature"] == signature
+    replayed = [tc for m in provider.requests[1] for tc in m.tool_calls]
+    assert replayed[0].thought_signature == signature
+
+    # Start a separate request so history is reconstructed from persisted JSON.
+    session.expire(msgs[1])
+    with _patch_provider(provider):
+        await _drain(
+            executor, session=session, agent=test_agent, user_id=test_user.id,
+            conversation_id=test_conversation.id, user_message="thanks",
+        )
+    restored = [tc for m in provider.requests[2] for tc in m.tool_calls]
+    assert restored[0].thought_signature == signature
 
 
 async def test_provider_auth_error_surfaced_as_friendly_message(
@@ -329,7 +353,8 @@ async def test_per_agent_tool_whitelist_filters_discovery(
             user_message="hi",
         )
 
-    assert captured_tool_names == ["securo__list_accounts"]
+    # The runtime's own show_page (ADR 0073) is no server tool: no list filters it.
+    assert captured_tool_names == ["securo__list_accounts", "show_page"]
 
 
 async def test_tool_result_passed_to_llm_in_full(session, test_user, test_agent, test_conversation):
@@ -421,8 +446,11 @@ async def test_auto_context_primer_prepended_when_enabled(session, test_user, te
             user_message="hi",
         )
     sys_msgs = captured["system"]
-    # Stack: guardrail [0] + identity primer [1] + agent system_prompt [2] + auto-context [3].
-    assert len(sys_msgs) == 4, f"expected guardrail + identity + agent prompt + auto-context, got {len(sys_msgs)}"
+    # Stack: guardrail [0] + identity primer [1] + agent system_prompt [2] + auto-context [3]
+    # + the app's pages [4] (a web conversation, ADR 0073).
+    assert len(sys_msgs) == 6, f"expected guardrail + identity + agent prompt + auto-context + pages + language, got {len(sys_msgs)}"
+    assert "never by copying the English text" in sys_msgs[-1]  # language rule closes (ADR 0084)
+    assert "show_page" in sys_msgs[4]
     assert "Runtime rules" in sys_msgs[0]
     assert "propose_" in sys_msgs[0]
     assert "Securo" in sys_msgs[1]            # identity primer mentions the product
@@ -460,8 +488,9 @@ async def test_auto_context_primer_skipped_when_disabled(session, test_user, tes
             user_message="hi",
         )
     sys_msgs = captured["system"]
-    # Guardrail [0] + identity [1] + agent prompt [2]; no auto-context primer.
-    assert len(sys_msgs) == 3
+    # Guardrail [0] + identity [1] + agent prompt [2] + pages [3]; no auto-context primer.
+    assert len(sys_msgs) == 5
+    assert "never by copying the English text" in sys_msgs[-1]  # language rule closes (ADR 0084)
     assert "Runtime rules" in sys_msgs[0]
     assert "Securo" in sys_msgs[1]
     assert sys_msgs[2] == "Just the agent prompt."
@@ -491,10 +520,11 @@ async def test_runtime_guardrail_always_present_even_with_no_agent_prompt(sessio
             user_message="hi",
         )
     sys_msgs = captured["system"]
-    # Guardrail [0] + identity primer [1] are the irreducible minimum —
-    # both are always present even when the user gave no system_prompt
-    # and turned auto-context off.
-    assert len(sys_msgs) == 2
+    # Guardrail [0] + identity primer [1] are the irreducible minimum,
+    # always present even when the user gave no system_prompt and turned
+    # auto-context off; a web conversation adds the app's pages [2].
+    assert len(sys_msgs) == 4
+    assert "never by copying the English text" in sys_msgs[-1]  # language rule closes (ADR 0084)
     assert "Runtime rules" in sys_msgs[0]
     assert "propose_" in sys_msgs[0]
     assert "Securo" in sys_msgs[1]
@@ -586,3 +616,313 @@ async def test_tool_budget_reserves_final_answer_round(
         select(Message).where(Message.conversation_id == test_conversation.id, Message.role == "assistant")
     )).scalars().all()
     assert any(m.content == "September spending decreased by 10%." for m in stored)
+
+
+async def test_history_window_never_opens_on_an_orphaned_tool_result(
+    session, test_user, test_agent, test_conversation,
+):
+    """A turn with parallel tool calls has an odd number of rows, so the
+    history window can start on a tool result whose assistant call was cut
+    off. Providers reject that, so the replay must start at a user message."""
+    test_agent.max_history_messages = 3  # window of 3 * 2 + 2 = 8 rows
+    await session.commit()
+
+    async def add(role, content="", **kw):
+        await conversation_service.append_message(
+            session, conversation_id=test_conversation.id, role=role, content=content, **kw,
+        )
+
+    await add("user", "q0")
+    await add("assistant", tool_calls=[
+        {"id": "c1", "name": "securo__list_accounts", "arguments": {}},
+        {"id": "c2", "name": "securo__list_budgets", "arguments": {}},
+    ])
+    await add("tool", "{}", tool_result={"tool_call_id": "c1"})
+    await add("tool", "{}", tool_result={"tool_call_id": "c2"})
+    await add("assistant", "a0")
+    for i in (1, 2):
+        await add("user", f"q{i}")
+        await add("assistant", f"a{i}")
+
+    provider = _ScriptedProvider([[
+        ChatChunk(type="text_delta", text="ok"),
+        ChatChunk(type="finish", finish_reason="stop"),
+    ]])
+    with _patch_provider(provider):
+        await _drain(
+            AgentExecutor(mcp=_FakeMCP(tools=[])),
+            session=session,
+            agent=test_agent,
+            user_id=test_user.id,
+            conversation_id=test_conversation.id,
+            user_message="new question",
+        )
+
+    replayed = [m for m in provider.requests[0] if m.role != "system"]
+    assert [(m.role, m.content) for m in replayed] == [
+        ("user", "q1"), ("assistant", "a1"),
+        ("user", "q2"), ("assistant", "a2"),
+        ("user", "new question"),
+    ]
+
+
+async def test_provider_receives_stable_conversation_session_id(
+    session, test_user, test_agent: Agent, test_conversation: Conversation
+):
+    """The executor hands the provider the conversation id, so backends
+    that route on a per-conversation session id can send it as a header."""
+    provider = _ScriptedProvider([[
+        ChatChunk(type="text_delta", text="ok"),
+        ChatChunk(type="finish", finish_reason="stop"),
+    ]])
+    with _patch_provider(provider):
+        await _drain(
+            AgentExecutor(mcp=_FakeMCP(tools=[])),
+            session=session,
+            agent=test_agent,
+            user_id=test_user.id,
+            conversation_id=test_conversation.id,
+            user_message="hi",
+        )
+    assert provider.session_id == str(test_conversation.id)
+
+
+# --- Tool access: the agent's list is enforced on calls, not only on what
+# --- the model is shown.
+
+
+def _calls_tool(name: str, args: str = "{}") -> list[list[ChatChunk]]:
+    return [
+        [
+            ChatChunk(type="tool_call_start", tool_call_id="t1", tool_name=name),
+            ChatChunk(type="tool_call_args_delta", tool_call_id="t1", args_delta=args),
+            ChatChunk(type="tool_call_end", tool_call_id="t1"),
+            ChatChunk(type="finish", finish_reason="tool_calls"),
+        ],
+        [ChatChunk(type="text_delta", text="done"), ChatChunk(type="finish", finish_reason="stop")],
+    ]
+
+
+def _handles(*names: str) -> list[ToolHandle]:
+    return [ToolHandle(server="securo", name=n, description="", parameters={"type": "object"}) for n in names]
+
+
+async def _run(session, test_user, agent, conversation, mcp, tool_name, args="{}"):
+    provider = _ScriptedProvider(_calls_tool(tool_name, args))
+    with _patch_provider(provider):
+        return await _drain(
+            AgentExecutor(mcp=mcp), session=session, agent=agent, user_id=test_user.id,
+            conversation_id=conversation.id, user_message="go",
+        )
+
+
+@pytest.mark.parametrize("args", ['{"months":12}{}', '{"months":'])
+async def test_tool_is_not_called_with_arguments_that_are_not_one_object(
+    session, test_user, test_agent, test_conversation, args
+):
+    """Two glued calls (#1318) or a cut-off object used to reach the tool as
+    `{"_raw": ...}` and fail inside it. The model gets the reason instead."""
+    from app.agents.services import agent_service
+
+    await agent_service.replace_tool_enablement(session, test_agent.id, [("securo", "list_accounts", True)])
+    mcp = _FakeMCP(tools=_handles("list_accounts"))
+    await _run(session, test_user, test_agent, test_conversation, mcp, "securo__list_accounts", args)
+
+    assert mcp.calls == []
+    rows = (await session.execute(
+        select(Message).where(Message.conversation_id == test_conversation.id, Message.role == "tool")
+    )).scalars().all()
+    assert len(rows) == 1
+    assert rows[0].tool_result["ok"] is False
+    assert "must be one JSON object" in rows[0].content
+
+
+@pytest.mark.parametrize("name", ["securo__delete_account", "delete_account"])
+async def test_disabled_tool_is_not_called_even_if_the_model_names_it(
+    session, test_user, test_agent, test_conversation, name
+):
+    from app.agents.services import agent_service
+
+    await agent_service.replace_tool_enablement(
+        session, test_agent.id,
+        [("securo", "list_accounts", True), ("securo", "delete_account", False)],
+    )
+    mcp = _FakeMCP(tools=_handles("list_accounts", "delete_account"))
+    events = await _run(session, test_user, test_agent, test_conversation, mcp, name)
+
+    assert mcp.calls == []
+    result = next(e for e in events if e.type == "tool_result")
+    assert result.tool_result["ok"] is False
+
+
+async def test_bare_tool_name_resolves_to_the_announced_tool(
+    session, test_user, test_agent, test_conversation
+):
+    from app.agents.services import agent_service
+
+    await agent_service.replace_tool_enablement(session, test_agent.id, [("securo", "list_accounts", True)])
+    mcp = _FakeMCP(tools=_handles("list_accounts"))
+    await _run(session, test_user, test_agent, test_conversation, mcp, "list_accounts")
+    assert mcp.calls == [("securo__list_accounts", {})]
+
+
+async def test_agent_created_with_no_tools_cannot_call_any(
+    session, test_user, test_workspace, test_conversation
+):
+    from app.agents.schemas.agent import AgentCreate
+    from app.agents.services import agent_service
+
+    agent = await agent_service.create_agent(
+        session, test_workspace.id, test_user.id,
+        AgentCreate(name="No tools", model="gpt-4o-mini", tools=[]),
+        discovered=[("securo", "list_accounts")],
+    )
+    test_conversation.agent_id = agent.id
+    await session.commit()
+    mcp = _FakeMCP(tools=_handles("list_accounts"))
+    await _run(session, test_user, agent, test_conversation, mcp, "securo__list_accounts")
+    assert mcp.calls == []
+
+
+async def test_tool_added_after_creation_is_not_callable(
+    session, test_user, test_workspace, test_conversation
+):
+    from app.agents.schemas.agent import AgentCreate
+    from app.agents.services import agent_service
+
+    agent = await agent_service.create_agent(
+        session, test_workspace.id, test_user.id,
+        AgentCreate(name="Early", model="gpt-4o-mini"),
+        discovered=[("securo", "list_accounts")],
+    )
+    test_conversation.agent_id = agent.id
+    await session.commit()
+    mcp = _FakeMCP(tools=_handles("list_accounts", "delete_account"))
+    await _run(session, test_user, agent, test_conversation, mcp, "securo__delete_account")
+    assert mcp.calls == []
+    assert await agent_service.allowed_tool_pairs(session, agent.id) == {("securo", "list_accounts")}
+
+
+async def test_agent_without_a_tool_list_keeps_every_tool(
+    session, test_user, test_agent, test_conversation
+):
+    """Agents from before tool lists were explicit (the migration leaves
+    them uninitialized) get every tool they could already use recorded on
+    their first turn."""
+    from app.agents.services import agent_service
+
+    assert test_agent.tools_initialized is False
+    mcp = _FakeMCP(tools=_handles("list_accounts", "list_budgets"))
+    await _run(session, test_user, test_agent, test_conversation, mcp, "securo__list_budgets")
+
+    assert mcp.calls == [("securo__list_budgets", {})]
+    assert test_agent.tools_initialized is True
+    assert await agent_service.allowed_tool_pairs(session, test_agent.id) == {
+        ("securo", "list_accounts"), ("securo", "list_budgets"),
+    }
+
+
+async def test_partial_discovery_is_not_recorded_as_the_tool_list(
+    session, test_user, test_agent, test_conversation
+):
+    """With a server down, an uninitialized agent still runs with what was
+    found, but nothing is written: the missing server's tools come back
+    enabled once it answers."""
+    from app.agents.services import agent_service
+
+    mcp = _FakeMCP(tools=_handles("list_accounts"))
+    mcp.unreachable = ("other",)
+    await _run(session, test_user, test_agent, test_conversation, mcp, "securo__list_accounts")
+
+    assert mcp.calls == [("securo__list_accounts", {})]
+    assert test_agent.tools_initialized is False
+    assert await agent_service.allowed_tool_pairs(session, test_agent.id) == set()
+
+
+async def test_initialization_seen_late_keeps_the_saved_list(session, test_user, test_agent):
+    """Two requests can discover at once, or the owner can save a list while
+    a turn is discovering. A request that still sees the agent as
+    uninitialized must not add rows over the list already written, nor fail
+    on rows that already exist."""
+    from sqlalchemy import update
+
+    from app.agents.services import agent_service
+
+    assert test_agent.tools_initialized is False
+    # The owner saves a list in another request; this request's copy of the
+    # agent still says uninitialized.
+    await session.execute(
+        update(Agent).where(Agent.id == test_agent.id).values(tools_initialized=True)
+        .execution_options(synchronize_session=False)
+    )
+    await session.commit()
+    await agent_service.replace_tool_enablement(
+        session, test_agent.id, [("securo", "list_accounts", False)]
+    )
+    # The stale copy: what this request loaded, without a pending write.
+    set_committed_value(test_agent, "tools_initialized", False)
+
+    await agent_service.initialize_tools(
+        session, test_agent, [("securo", "list_accounts"), ("securo", "list_budgets")]
+    )
+
+    assert test_agent.tools_initialized is True
+    rows = {(r.server, r.tool_name, r.enabled) for r in await agent_service.list_tools(session, test_agent.id)}
+    assert rows == {("securo", "list_accounts", False)}
+
+
+async def test_initialization_runs_once(session, test_user, test_agent):
+    from app.agents.services import agent_service
+
+    await agent_service.initialize_tools(session, test_agent, [("securo", "list_accounts")])
+    # A second request with a stale copy, without a pending write.
+    set_committed_value(test_agent, "tools_initialized", False)
+    await agent_service.initialize_tools(
+        session, test_agent, [("securo", "list_accounts"), ("securo", "list_budgets")]
+    )
+
+    assert await agent_service.allowed_tool_pairs(session, test_agent.id) == {("securo", "list_accounts")}
+
+
+async def test_losing_the_initialization_claim_ends_the_transaction(session, test_user, test_agent):
+    """hold_active locks the workspace row until the transaction ends. A
+    request that loses the claim must end it before returning: the executor
+    goes on to stream the model's answer, and a suspension would wait on the
+    lock all that time."""
+    from app.agents.services import agent_service
+
+    await agent_service.initialize_tools(session, test_agent, [("securo", "list_accounts")])
+    # A second request with a stale copy, without a pending write.
+    set_committed_value(test_agent, "tools_initialized", False)
+    await session.execute(select(Agent.id).where(Agent.id == test_agent.id))
+    claim_transaction = session.sync_session.get_transaction()
+    assert claim_transaction is not None and claim_transaction.is_active
+
+    await agent_service.initialize_tools(
+        session, test_agent, [("securo", "list_accounts"), ("securo", "list_budgets")]
+    )
+
+    assert not claim_transaction.is_active
+    assert test_agent.tools_initialized is True
+    assert await agent_service.allowed_tool_pairs(session, test_agent.id) == {("securo", "list_accounts")}
+
+
+async def test_tool_list_records_a_server_named_by_a_long_url(session, test_user, test_agent):
+    """An extra server registered without an alias is named by its URL."""
+    from app.agents.services import agent_service
+
+    server = "https://mcp.example.com/" + "a" * 100 + "/mcp"
+    await agent_service.initialize_tools(session, test_agent, [(server, "ping")])
+
+    assert await agent_service.allowed_tool_pairs(session, test_agent.id) == {(server, "ping")}
+
+
+async def test_the_prompt_offers_a_breakdown_and_no_pie():
+    # Securo draws no pies (#2403): the parts of a total are a breakdown, drawn
+    # as ranked bars. The chat still draws a pie from a chat saved before.
+    from app.agents.runtime.executor import _RUNTIME_GUARDRAIL
+
+    assert "line | bar | area | breakdown" in _RUNTIME_GUARDRAIL
+    assert '{"type":"breakdown","data":[{"name":"Food","value":500}' in _RUNTIME_GUARDRAIL
+    assert '"type":"pie"' not in _RUNTIME_GUARDRAIL
+    assert "| pie" not in _RUNTIME_GUARDRAIL

@@ -1,4 +1,4 @@
-import { useRef, useState, useEffect, useCallback } from 'react'
+import { useRef, useState, useEffect, useCallback, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useDateLocale } from '@/hooks/use-display-locale'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
@@ -61,6 +61,7 @@ export function TransactionAttachments({
   const { t } = useTranslation()
   const queryClient = useQueryClient()
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const nextUploadId = useRef(0)
   const lastClickedRef = useRef<string | null>(null)
   const [dragOver, setDragOver] = useState(false)
   const [deletingId, setDeletingId] = useState<string | null>(null)
@@ -79,7 +80,7 @@ export function TransactionAttachments({
     staleTime: 5 * 60 * 1000,
   })
 
-  const allowedExtensions = attachmentSettings?.allowed_extensions ?? ['jpg', 'jpeg', 'png', 'webp', 'gif', 'heic', 'pdf']
+  const allowedExtensions = useMemo(() => attachmentSettings?.allowed_extensions ?? ['jpg', 'jpeg', 'png', 'webp', 'gif', 'heic', 'pdf', 'xml', 'csv'], [attachmentSettings?.allowed_extensions])
   const maxFileSize = (attachmentSettings?.max_file_size_mb ?? 10) * 1024 * 1024
   const maxAttachments = attachmentSettings?.max_attachments_per_transaction ?? 10
 
@@ -95,17 +96,20 @@ export function TransactionAttachments({
     const urls: string[] = []
 
     const renderPdfThumbnail = async (blobUrl: string): Promise<string> => {
-      const pdf = await getDocument(blobUrl).promise
-      const page = await pdf.getPage(1)
-      const scale = 200 / page.getViewport({ scale: 1 }).width
-      const viewport = page.getViewport({ scale })
-      const canvas = document.createElement('canvas')
-      canvas.width = viewport.width
-      canvas.height = viewport.height
-      await page.render({ canvas, canvasContext: canvas.getContext('2d')!, viewport }).promise
-      const dataUrl = canvas.toDataURL('image/png')
-      pdf.destroy()
-      return dataUrl
+      const loadingTask = getDocument({ url: blobUrl })
+      try {
+        const pdf = await loadingTask.promise
+        const page = await pdf.getPage(1)
+        const scale = 200 / page.getViewport({ scale: 1 }).width
+        const viewport = page.getViewport({ scale })
+        const canvas = document.createElement('canvas')
+        canvas.width = viewport.width
+        canvas.height = viewport.height
+        await page.render({ canvas, viewport }).promise
+        return canvas.toDataURL('image/png')
+      } finally {
+        await loadingTask.destroy()
+      }
     }
 
     const loadThumbnails = async () => {
@@ -273,14 +277,14 @@ export function TransactionAttachments({
       }
       const ext = getFileExtension(file.name)
       if (!allowedExtensions.includes(ext)) {
-        toast.error(t('transactions.attachmentTypeNotAllowed'))
+        toast.error(t('transactions.attachmentTypeNotAllowed', { types: allowedExtensions.join(', ') }))
         continue
       }
       if (file.size > maxFileSize) {
         toast.error(t('transactions.attachmentTooLarge'))
         continue
       }
-      const optimisticId = `optimistic-${crypto.randomUUID()}`
+      const optimisticId = `optimistic-${nextUploadId.current++}`
       uploadMutation.mutate({ file, optimisticId })
       uploaded++
     }
@@ -419,7 +423,7 @@ export function TransactionAttachments({
 
                 {/* Hover action bar — floats over bottom of thumbnail */}
                 {!isUploading && (
-                <div className={`absolute left-0 right-0 bottom-[44px] flex items-center justify-center gap-1 px-2 py-1.5 transition-all duration-200 ${
+                <div className={`absolute start-0 end-0 bottom-[44px] flex items-center justify-center gap-1 px-2 py-1.5 transition-all duration-200 ${
                   isConfirming
                     ? 'opacity-100 translate-y-0'
                     : 'opacity-0 translate-y-1 group-hover:opacity-100 group-hover:translate-y-0'
@@ -453,7 +457,7 @@ export function TransactionAttachments({
                               : 'text-muted-foreground hover:text-foreground hover:bg-accent'
                           }`}
                           onClick={(e) => { e.stopPropagation(); handlePreview(att as Attachment) }}
-                          title="Preview"
+                          title={t('common.preview')}
                         >
                           <Eye size={14} />
                         </button>
@@ -469,7 +473,7 @@ export function TransactionAttachments({
                           type="button"
                           className="p-1.5 rounded-md text-muted-foreground hover:text-foreground hover:bg-accent cursor-pointer transition-colors"
                           onClick={(e) => { e.stopPropagation(); handleDownload(att as Attachment) }}
-                          title="Download"
+                          title={t('common.download')}
                         >
                           <Download size={14} />
                         </button>

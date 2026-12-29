@@ -1,6 +1,7 @@
 import type {
   InstallmentSeriesInput,
   Transaction,
+  TransactionCategoryLinesInput,
   TransactionEditPayload,
   TransactionSplitsInput,
 } from '../types'
@@ -15,23 +16,28 @@ export interface InstallmentSeriesFormInput {
   categoryId: string | null
   payeeId: string | null
   description: string
-  amount: string
+  amount: number
   date: string
   type: 'debit' | 'credit'
   currency?: string
   notes: string
   fxFields: Pick<Partial<Transaction>, 'amount_primary' | 'fx_rate_used'>
   splits: TransactionSplitsInput | null
+  /** A split across categories: every installment gets the same parts. */
+  categoryLines?: TransactionCategoryLinesInput | null
   installmentCount: string
-  installmentFrequency: 'monthly' | 'quarterly' | 'weekly' | 'yearly'
+  installmentFrequency: 'monthly' | 'quarterly' | 'semiannual' | 'weekly' | 'biweekly' | 'yearly'
   status: 'posted' | 'pending'
+  /** Status of parcels 2..n; 'posted' only for accounts without a bank connection. */
+  installmentsStatus?: 'posted' | 'pending'
 }
 
 /**
- * Scope prompts are only meaningful for installment series created by the
- * manual installment endpoint. Provider-synced rows may carry installment
- * metadata, but they are independent bank transactions and must be edited
- * or deleted one at a time.
+ * Scope prompts (both edit and delete) require a stable
+ * `installment_series_id`. Provider-synced installment rows without a series
+ * id carry only a non-unique purchase fingerprint (separate same-day purchases
+ * on the same card can share the same metadata), so they are edited and
+ * deleted one at a time.
  *
  * The series id is the signal, not `source`: bank sync absorbs a matching
  * manual row by flipping its `source` to "sync" (connection_service's fuzzy
@@ -58,7 +64,8 @@ export function isManualInstallmentSeriesRow(
  * "Repeat as installments": the transaction is repeated N times, so
  * `base.amount` is the per-parcel amount and the backend derives the series
  * total as `amount * installments` (no separate total is sent). The first
- * parcel carries the transaction's own status; subsequent ones are "pending".
+ * parcel carries the transaction's own status; subsequent ones are "pending"
+ * unless `installmentsStatus` says otherwise.
  *
  * - `installments` is clamped to the backend's [2, 360] range (empty or
  *   invalid input falls back to 2).
@@ -75,19 +82,21 @@ export function buildInstallmentSeriesInput(
   return {
     base: {
       account_id: input.accountId,
-      category_id: input.categoryId || null,
+      category_id: input.categoryLines ? null : input.categoryId || null,
       payee_id: input.payeeId || null,
       description: input.description,
-      amount: parseFloat(input.amount),
+      amount: input.amount,
       date: input.date,
       type: input.type,
       ...(input.currency ? { currency: input.currency } : {}),
       notes: input.notes.trim() || null,
       ...input.fxFields,
       ...(input.splits ? { splits: input.splits } : {}),
+      ...(input.categoryLines ? { category_lines: input.categoryLines } : {}),
     },
     installments,
     first_installment_status: input.status,
+    installments_status: input.installmentsStatus ?? 'pending',
     frequency: input.installmentFrequency,
   }
 }

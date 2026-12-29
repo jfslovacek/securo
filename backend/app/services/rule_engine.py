@@ -2,13 +2,16 @@
 import re
 import unicodedata
 import uuid
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from app.models.transaction import Transaction
+
+#: Length of `Transaction.notes`; an `append_notes` past it is skipped.
+NOTES_MAX_LENGTH = 1000
 
 
 def _strip_accents(text: str) -> str:
@@ -41,6 +44,22 @@ def _to_decimal(val) -> Decimal:
         return Decimal("0")
 
 
+def _signed_amount(tx: "Transaction", raw) -> Decimal:
+    """The amount as a condition compares it: credits positive, debits negative.
+
+    Amounts are stored positive with the direction in `type`, so an unsigned
+    comparison sees every transaction as positive. The sign is what lets
+    `amount > 0` select income and `amount < 0` expenses. The magnitude is
+    taken first because a row saved with a negative amount (the manual API
+    does not reject one) must follow the same contract: the sign comes from
+    `type` alone.
+    """
+    amount = abs(_to_decimal(raw))
+    if getattr(tx, "type", None) == "debit":
+        amount = -amount
+    return amount
+
+
 def _to_date(val) -> date | None:
     if isinstance(val, datetime):
         return val.date()
@@ -54,12 +73,89 @@ def _to_date(val) -> date | None:
     return None
 
 
-def _match_condition(condition: dict, tx: "Transaction") -> bool:
+def _as_uuid(val) -> uuid.UUID | None:
+    if isinstance(val, uuid.UUID):
+        return val
+    if val is None:
+        return None
+    try:
+        return uuid.UUID(str(val).strip())
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+def canonical_uuid_str(val: object) -> str | None:
+    """Return a canonical lowercase UUID string, or None if not a valid UUID."""
+    parsed = _as_uuid(val)
+    return str(parsed) if parsed is not None else None
+
+
+def conditions_reference_id(
+    conditions: list | None,
+    field_name: str,
+    target_id: uuid.UUID,
+) -> bool:
+    """Return True if any top-level or nested leaf condition matches `(field_name, target_id)`."""
+    target = str(target_id)
+    for node in conditions or []:
+        if _is_group(node):
+            if conditions_reference_id(node.get("conditions"), field_name, target_id):
+                return True
+            continue
+        if (
+            isinstance(node, dict)
+            and node.get("field") == field_name
+            and canonical_uuid_str(node.get("value")) == target
+        ):
+            return True
+    return False
+
+
+def repoint_condition_id(
+    conditions: list | None,
+    field_name: str,
+    source_id: uuid.UUID,
+    destination_id: uuid.UUID,
+) -> list[dict]:
+    """Return a new condition tree with `(field_name, source_id)` rewritten to `destination_id`."""
+    source = str(source_id)
+    replacement = str(destination_id)
+    rebuilt: list[dict] = []
+    for node in conditions or []:
+        if _is_group(node):
+            rebuilt.append(
+                {
+                    **node,
+                    "conditions": repoint_condition_id(
+                        node.get("conditions"),
+                        field_name,
+                        source_id,
+                        destination_id,
+                    ),
+                }
+            )
+            continue
+        if (
+            isinstance(node, dict)
+            and node.get("field") == field_name
+            and canonical_uuid_str(node.get("value")) == source
+        ):
+            rebuilt.append({**node, "value": replacement})
+            continue
+        rebuilt.append(node)
+    return rebuilt
+
+
+def _match_condition(
+    condition: dict,
+    tx: "Transaction",
+    *,
+    category_group_map: Mapping[uuid.UUID, uuid.UUID | None] | None = None,
+    split_category_ids: Collection[uuid.UUID] | None = None,
+) -> bool:
     field = condition.get("field", "")
     op = condition.get("op", "")
     value = condition.get("value")
-
-    tx_val = getattr(tx, field, None)
 
     # A blank value matches everything: "" is a substring of any string, every
     # string starts/ends with it, an empty regex always matches, and numeric
@@ -68,6 +164,53 @@ def _match_condition(condition: dict, tx: "Transaction") -> bool:
     # match rather than recategorizing their whole ledger. Explicit 0/False
     # are real values and pass through.
     if value is None or (isinstance(value, str) and not value.strip()):
+        return False
+
+    if field in ("category_id", "category_group_id"):
+        if op not in ("equals", "not_equals"):
+            return False
+        target_id = _as_uuid(value)
+        if target_id is None:
+            return False
+
+        # Collect every category the transaction carries: its single category_id
+        # plus any category-split line ids (split rows keep category_id = None).
+        tx_cat_ids: set[uuid.UUID] = set()
+        raw_cat_id = _as_uuid(getattr(tx, "category_id", None))
+        if raw_cat_id is not None:
+            tx_cat_ids.add(raw_cat_id)
+        if split_category_ids:
+            for split_cat_id in split_category_ids:
+                parsed = _as_uuid(split_cat_id)
+                if parsed is not None:
+                    tx_cat_ids.add(parsed)
+
+        if field == "category_id":
+            matched = target_id in tx_cat_ids
+        else:
+            tx_group_ids: set[uuid.UUID] = set()
+            if category_group_map is not None:
+                for cat_id in tx_cat_ids:
+                    group_id = category_group_map.get(cat_id)
+                    if group_id is not None:
+                        tx_group_ids.add(group_id)
+            else:
+                # Fallback for pure unit tests that attach an in-memory `category`
+                # object without passing a workspace `category_group_map`. Read
+                # directly from `__dict__` so SQLAlchemy never lazy-loads.
+                cat_obj = tx.__dict__.get("category")
+                raw_group_id = _as_uuid(getattr(cat_obj, "group_id", None))
+                if raw_group_id is not None:
+                    tx_group_ids.add(raw_group_id)
+            matched = target_id in tx_group_ids
+
+        return matched if op == "equals" else not matched
+
+    tx_val = getattr(tx, field, None)
+
+    # A row the provider never labelled cannot satisfy a condition on its
+    # label, and negated ops would otherwise match every such row.
+    if field == "provider_category" and not tx_val:
         return False
 
     # String operators
@@ -84,8 +227,25 @@ def _match_condition(condition: dict, tx: "Transaction") -> bool:
         if op == "ends_with":
             return tx_str.endswith(val_str)
         if op == "equals":
+            # Amounts are stored with a fixed scale (100.00) while the rule
+            # form submits the number as typed (100): comparing their string
+            # forms would never agree. Compare numerically when both sides
+            # parse, and fall back to text when either does not. The
+            # comparison is signed: a debit of 100.00 is -100.
+            if field == "amount":
+                try:
+                    return _signed_amount(tx, tx_val) == Decimal(str(value))
+                except InvalidOperation:
+                    pass
             return tx_str == val_str
         if op == "not_equals":
+            # Signed for the same reason as `equals`: a debit of 100.00 is
+            # -100, so it is not equal to the typed 100.
+            if field == "amount":
+                try:
+                    return _signed_amount(tx, tx_val) != Decimal(str(value))
+                except InvalidOperation:
+                    pass
             return tx_str != val_str
         if op == "regex":
             try:
@@ -114,7 +274,10 @@ def _match_condition(condition: dict, tx: "Transaction") -> bool:
             if op == "lte":
                 return tx_date <= val_date
 
-        tx_num = _to_decimal(tx_val)
+        # Amounts are stored positive with the direction in `type`, so the
+        # comparison needs the signed value: `amount > 0` is income and
+        # `amount < 0` expenses.
+        tx_num = _signed_amount(tx, tx_val) if field == "amount" else _to_decimal(tx_val)
         val_num = _to_decimal(value)
         if op == "gt":
             return tx_num > val_num
@@ -133,7 +296,13 @@ def _is_group(node: dict) -> bool:
     return isinstance(node, dict) and isinstance(node.get("conditions"), list)
 
 
-def _match_group(group: dict, tx: "Transaction") -> bool:
+def _match_group(
+    group: dict,
+    tx: "Transaction",
+    *,
+    category_group_map: Mapping[uuid.UUID, uuid.UUID | None] | None = None,
+    split_category_ids: Collection[uuid.UUID] | None = None,
+) -> bool:
     """Evaluate one nested group: its leaves joined by the group's own operator.
 
     Groups hold leaves only, which caps a rule at two levels. A nested group
@@ -143,13 +312,28 @@ def _match_group(group: dict, tx: "Transaction") -> bool:
     conditions = group.get("conditions") or []
     if not conditions:
         return False
-    results = [_match_condition(c, tx) for c in conditions]
+    results = [
+        _match_condition(
+            c,
+            tx,
+            category_group_map=category_group_map,
+            split_category_ids=split_category_ids,
+        )
+        for c in conditions
+    ]
     if group.get("op") == "or":
         return any(results)
     return all(results)  # "and" is default
 
 
-def evaluate_conditions(conditions_op: str, conditions: list[dict], tx: "Transaction") -> bool:
+def evaluate_conditions(
+    conditions_op: str,
+    conditions: list[dict],
+    tx: "Transaction",
+    *,
+    category_group_map: Mapping[uuid.UUID, uuid.UUID | None] | None = None,
+    split_category_ids: Collection[uuid.UUID] | None = None,
+) -> bool:
     """Return True if the transaction matches the rule's conditions.
 
     Each entry is either a leaf condition (`field`/`op`/`value`) or a group that
@@ -159,7 +343,19 @@ def evaluate_conditions(conditions_op: str, conditions: list[dict], tx: "Transac
     if not conditions:
         return False
     results = [
-        _match_group(node, tx) if _is_group(node) else _match_condition(node, tx)
+        _match_group(
+            node,
+            tx,
+            category_group_map=category_group_map,
+            split_category_ids=split_category_ids,
+        )
+        if _is_group(node)
+        else _match_condition(
+            node,
+            tx,
+            category_group_map=category_group_map,
+            split_category_ids=split_category_ids,
+        )
         for node in conditions
     ]
     if conditions_op == "or":
@@ -172,17 +368,22 @@ def merge_notes(existing: str | None, incoming: str | None) -> str | None:
 
     Used when an incoming charge is folded into a row that already has notes:
     the existing text is never dropped, the incoming one is only appended when
-    it is not already in there.
+    it is not already in there. The incoming part is cut to what still fits
+    `Transaction.notes` (`NOTES_MAX_LENGTH`): a longer note would fail the
+    write and the batch with it.
     """
     incoming = (incoming or "").strip()
     if not incoming:
         return existing
     existing = (existing or "").strip()
     if not existing:
-        return incoming
+        return incoming[:NOTES_MAX_LENGTH]
     if incoming in existing:
         return existing
-    return f"{existing} {incoming}"
+    room = NOTES_MAX_LENGTH - len(existing) - 1
+    if room <= 0:
+        return existing
+    return f"{existing} {incoming[:room]}"
 
 
 def apply_rule_actions(
@@ -191,16 +392,36 @@ def apply_rule_actions(
     category_already_set: bool,
     *,
     skip_description: bool = False,
-    hidden_category_ids: Collection[uuid.UUID] | None = None,
+    skip_payee: bool = False,
+    assignable_category_ids: Collection[uuid.UUID] | None = None,
+    existing_payee_ids: Collection[uuid.UUID] | None = None,
+    ignored_category_ids: Collection[uuid.UUID] = (),
 ) -> bool:
     """Apply actions in-place and return the updated category-set flag.
 
-    A category the workspace has hidden is never assigned: hiding it means the
-    user stopped using it, so a rule that still points at one keeps its other
-    actions and drops only the categorization. The transaction is left
-    uncategorized rather than filed under a category the pickers no longer
-    offer.
+    Only a category in `assignable_category_ids` is ever written. A rule that
+    names any other one keeps its remaining actions and drops the
+    categorization, leaving the transaction uncategorized.
+
+    That covers two cases. A hidden category means the user stopped using it,
+    so the pickers no longer offer it and neither should a rule. A category
+    that is simply gone means the rule went stale: its id lives inside a JSON
+    action with no foreign key behind it, and writing it would fail the insert
+    and take the whole import or sync batch with it.
+
+    Passing nothing skips the check, for callers with no workspace at hand.
+
+    `set_payee` keeps its payee id the same way and can outlive the payee, so
+    it only writes an id in `existing_payee_ids`. Passing nothing skips that
+    check too.
+
+    A leg of a transfer (any row with a `transfer_pair_id`) has to keep
+    counting in its account's balance, or money would arrive on one side
+    without leaving the other. So on a leg `ignore` is skipped, and so is a
+    `set_category` naming one of `ignored_category_ids`; the rule's other
+    actions still apply, and a later rule may still categorize the leg.
     """
+    is_transfer_leg = getattr(tx, "transfer_pair_id", None) is not None
     for action in actions:
         op = action.get("op")
         value = action.get("value")
@@ -210,7 +431,9 @@ def apply_rule_actions(
                 category_id = uuid.UUID(str(value))
             except (ValueError, AttributeError):
                 continue
-            if hidden_category_ids and category_id in hidden_category_ids:
+            if assignable_category_ids is not None and category_id not in assignable_category_ids:
+                continue
+            if is_transfer_leg and category_id in ignored_category_ids:
                 continue
             tx.category_id = category_id
             category_already_set = True
@@ -227,10 +450,15 @@ def apply_rule_actions(
             tx.description_is_rule_managed = True
 
         elif op == "set_payee":
+            if skip_payee:
+                continue
             try:
-                tx.payee_id = uuid.UUID(str(value))
+                payee_id = uuid.UUID(str(value))
             except (ValueError, AttributeError):
-                pass
+                continue
+            if existing_payee_ids is not None and payee_id not in existing_payee_ids:
+                continue
+            tx.payee_id = payee_id
 
         elif op == "append_notes":
             new_tags = str(value or "").strip()
@@ -238,9 +466,16 @@ def apply_rule_actions(
                 continue
             existing = tx.notes or ""
             if new_tags not in existing:
-                tx.notes = (existing + " " + new_tags).strip() if existing else new_tags
+                notes = (existing + " " + new_tags).strip() if existing else new_tags
+                # A note past the column would fail the write and the batch with it.
+                if len(notes) <= NOTES_MAX_LENGTH:
+                    tx.notes = notes
 
-        elif op == "ignore":
+        elif op == "ignore" and not is_transfer_leg:
             tx.is_ignored = True
+
+        elif op == "hide_from_dashboard":
+            # Display only (#2056), so a transfer leg may take it too.
+            tx.hide_from_dashboard = True
 
     return category_already_set

@@ -6,23 +6,39 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.reports import _add_years
+from app.core.app_clock import app_today
 from app.core.database import get_async_session
+from app.core.money import MoneyOutOfRange
 from app.core.workspace_context import (
     WorkspaceContext,
     current_workspace,
     current_writable_workspace,
 )
 from app.schemas.account import (
+    AccountBalanceAdjustment,
+    AccountBalanceUpdate,
     AccountCreate,
+    AccountCardRead,
+    AccountCardsUpdate,
     AccountRead,
+    AccountRunningBalancePoint,
+    LoanBalanceAdjustment,
+    LoanBalanceUpdate,
+    LoanScheduleRead,
     AccountSummary,
     AccountUpdate,
     CreditCardBillRead,
 )
 from app.services import account_service
-from app.services.fx_rate_service import convert
+from app.services.fx_rate_service import _resolve_rate
 
 router = APIRouter(prefix="/api/accounts", tags=["accounts"])
+
+# Same cap as the reports' custom range (`_MAX_CUSTOM_RANGE_YEARS`), counted
+# the same way: the series has one point per day. The account page charts the
+# latest part of a longer range (#1202).
+_MAX_RUNNING_BALANCE_YEARS = 10
 
 
 @router.get("", response_model=list[AccountRead])
@@ -32,14 +48,39 @@ async def list_accounts(
     session: AsyncSession = Depends(get_async_session),
 ):
     accounts = await account_service.get_accounts(session, ctx.workspace.id, include_closed=include_closed)
-    primary_currency = ctx.user.primary_currency
     for acc in accounts:
-        if acc["currency"] != primary_currency:
-            converted, _ = await convert(
-                session, Decimal(str(acc["current_balance"])), acc["currency"], primary_currency,
-            )
-            acc["balance_primary"] = float(converted)
+        await _convert_to_primary(session, acc, ctx.user.primary_currency)
     return accounts
+
+
+async def _convert_to_primary(session: AsyncSession, acc: dict, primary_currency: str) -> None:
+    """Fill the primary-currency balance and open bill of a serialized account."""
+    if acc["currency"] == primary_currency:
+        return
+    # Use the real rate only: the 1:1 fallback would present a foreign
+    # balance as already converted (issue #1165). Leaving it unset makes
+    # the UI show the native currency and flag the missing rate.
+    rate = await _resolve_rate(session, acc["currency"], primary_currency)
+    if rate is None:
+        acc["fx_fallback"] = True
+        return
+    converted = Decimal(str(acc["current_balance"])) * rate
+    acc["balance_primary"] = float(converted.quantize(Decimal("0.01")))
+    if acc["open_bill_total"] is not None:
+        bill = Decimal(str(acc["open_bill_total"])) * rate
+        acc["open_bill_total_primary"] = float(bill.quantize(Decimal("0.01")))
+    if acc.get("line_open_bill_total") is not None:
+        line = Decimal(str(acc["line_open_bill_total"])) * rate
+        acc["line_open_bill_total_primary"] = float(line.quantize(Decimal("0.01")))
+
+
+@router.get("/linked-cards", response_model=list[AccountCardRead])
+async def list_linked_cards(
+    ctx: WorkspaceContext = Depends(current_workspace),
+    session: AsyncSession = Depends(get_async_session),
+):
+    """List provider-discovered card endings for the current workspace."""
+    return await account_service.get_workspace_linked_cards(session, ctx.workspace.id)
 
 
 @router.get("/{account_id}/summary", response_model=AccountSummary)
@@ -64,18 +105,27 @@ async def get_account_summary(
     account = await account_service.get_account(session, account_id, ctx.workspace.id)
     primary_currency = ctx.user.primary_currency
     if account and account.currency != primary_currency:
-        bal, _ = await convert(session, Decimal(str(summary["current_balance"])), account.currency, primary_currency)
-        opening, _ = await convert(session, Decimal(str(summary["opening_balance"])), account.currency, primary_currency)
-        inc, _ = await convert(session, Decimal(str(summary["monthly_income"])), account.currency, primary_currency)
-        exp, _ = await convert(session, Decimal(str(summary["monthly_expenses"])), account.currency, primary_currency)
-        projected_inc, _ = await convert(session, Decimal(str(summary["projected_income"])), account.currency, primary_currency)
-        projected_exp, _ = await convert(session, Decimal(str(summary["projected_expenses"])), account.currency, primary_currency)
-        summary["current_balance_primary"] = float(bal)
-        summary["opening_balance_primary"] = float(opening)
-        summary["monthly_income_primary"] = float(inc)
-        summary["monthly_expenses_primary"] = float(exp)
-        summary["projected_income_primary"] = float(projected_inc)
-        summary["projected_expenses_primary"] = float(projected_exp)
+        # Same rule as list_accounts: without a real rate, leave the *_primary
+        # fields unset instead of returning 1:1 values as if converted (#1165).
+        rate = await _resolve_rate(session, account.currency, primary_currency)
+        if rate is None:
+            summary["fx_fallback"] = True
+        else:
+            for field in (
+                "current_balance", "opening_balance", "monthly_income",
+                "monthly_expenses", "projected_income", "projected_expenses",
+            ):
+                converted = Decimal(str(summary[field])) * rate
+                summary[f"{field}_primary"] = float(converted.quantize(Decimal("0.01")))
+            # The page shows projected_expenses - carried_credit: the credit is
+            # what the converted spending loses once the net is converted and
+            # rounded on its own, so the bill matches the converted balance to
+            # the cent (#2345).
+            net = account_service.cycle_bill_total(summary) * rate
+            summary["carried_credit_primary"] = float(
+                Decimal(str(summary["projected_expenses_primary"]))
+                - net.quantize(Decimal("0.01"))
+            )
 
     return summary
 
@@ -101,12 +151,49 @@ async def get_account_balance_history(
     if account and account.currency != primary_currency:
         for point in history:
             point_date = date.fromisoformat(point["date"])
-            converted, _ = await convert(
-                session, Decimal(str(point["balance"])), account.currency, primary_currency, target_date=point_date,
-            )
-            point["balance_primary"] = float(converted)
+            rate = await _resolve_rate(session, account.currency, primary_currency, point_date)
+            if rate is None:
+                point["fx_fallback"] = True
+            else:
+                converted = Decimal(str(point["balance"])) * rate
+                point["balance_primary"] = float(converted.quantize(Decimal("0.01")))
 
     return history
+
+
+@router.get("/{account_id}/running-balance", response_model=list[AccountRunningBalancePoint])
+async def get_account_running_balance(
+    account_id: uuid.UUID,
+    date_from: Optional[date] = Query(None, alias="from"),
+    date_to: Optional[date] = Query(None, alias="to"),
+    ctx: WorkspaceContext = Depends(current_workspace),
+    session: AsyncSession = Depends(get_async_session),
+):
+    """Daily account balance on immutable bank dates (#1202).
+
+    Missing bounds default like the summary's: month start to today.
+    """
+    today = app_today()
+    date_from = date_from or today.replace(day=1)
+    date_to = date_to or today
+    if date_to < date_from:
+        raise HTTPException(status_code=422, detail="to must be on or after from")
+    if date_to > _add_years(date_from, _MAX_RUNNING_BALANCE_YEARS):
+        raise HTTPException(
+            status_code=422,
+            detail=f"Range is too wide (max {_MAX_RUNNING_BALANCE_YEARS} years)",
+        )
+
+    try:
+        series = await account_service.get_account_running_balance(
+            session, account_id, ctx.workspace.id, ctx.user.primary_currency,
+            date_from, date_to,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    if series is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Account not found")
+    return series
 
 
 @router.get("/{account_id}/bills", response_model=list[CreditCardBillRead])
@@ -130,16 +217,97 @@ async def get_account_bills(
     return bills
 
 
+@router.get("/{account_id}/loan-schedule", response_model=LoanScheduleRead)
+async def get_loan_schedule(
+    account_id: uuid.UUID,
+    ctx: WorkspaceContext = Depends(current_workspace),
+    session: AsyncSession = Depends(get_async_session),
+):
+    schedule = await account_service.get_loan_schedule(session, account_id, ctx.workspace.id)
+    if schedule is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Loan account not found")
+    return schedule
+
+
+@router.post("/{account_id}/loan-balance", response_model=LoanBalanceAdjustment)
+async def adjust_loan_balance(
+    account_id: uuid.UUID,
+    data: LoanBalanceUpdate,
+    ctx: WorkspaceContext = Depends(current_writable_workspace),
+    session: AsyncSession = Depends(get_async_session),
+):
+    try:
+        result = await account_service.adjust_loan_balance(
+            session, account_id, ctx.workspace.id, ctx.user_id, data
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    if result is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Loan account not found")
+    return result
+
+
+@router.post("/{account_id}/balance-adjustment", response_model=AccountBalanceAdjustment)
+async def adjust_account_balance(
+    account_id: uuid.UUID,
+    data: AccountBalanceUpdate,
+    ctx: WorkspaceContext = Depends(current_writable_workspace),
+    session: AsyncSession = Depends(get_async_session),
+):
+    try:
+        result = await account_service.adjust_account_balance(
+            session, account_id, ctx.workspace.id, ctx.user_id, data
+        )
+    except MoneyOutOfRange as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    if result is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Account not found")
+    return result
+
+
+@router.get("/{account_id}/linked-cards", response_model=list[AccountCardRead])
+async def get_linked_cards(
+    account_id: uuid.UUID,
+    ctx: WorkspaceContext = Depends(current_workspace),
+    session: AsyncSession = Depends(get_async_session),
+):
+    cards = await account_service.get_linked_cards(session, account_id, ctx.workspace.id)
+    if cards is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Account not found")
+    return cards
+
+
+@router.patch("/{account_id}/linked-cards", response_model=list[AccountCardRead])
+async def update_linked_cards(
+    account_id: uuid.UUID,
+    data: AccountCardsUpdate,
+    ctx: WorkspaceContext = Depends(current_writable_workspace),
+    session: AsyncSession = Depends(get_async_session),
+):
+    try:
+        cards = await account_service.update_linked_card_labels(
+            session, account_id, ctx.workspace.id, data.cards
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    if cards is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Account not found")
+    return cards
+
+
 @router.get("/{account_id}", response_model=AccountRead)
 async def get_account(
     account_id: uuid.UUID,
     ctx: WorkspaceContext = Depends(current_workspace),
     session: AsyncSession = Depends(get_async_session),
 ):
-    account = await account_service.get_account(session, account_id, ctx.workspace.id)
+    account = await account_service.get_account_with_balances(session, account_id, ctx.workspace.id)
     if not account:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Account not found")
-    return account_service.serialize_account(account, None, None, account.connection)
+    await _convert_to_primary(session, account, ctx.user.primary_currency)
+    return account
 
 
 @router.post("", response_model=AccountRead, status_code=status.HTTP_201_CREATED)
@@ -148,7 +316,10 @@ async def create_account(
     ctx: WorkspaceContext = Depends(current_writable_workspace),
     session: AsyncSession = Depends(get_async_session),
 ):
-    account = await account_service.create_account(session, ctx.workspace.id, ctx.user_id, data)
+    try:
+        account = await account_service.create_account(session, ctx.workspace.id, ctx.user_id, data)
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
     return account_service.serialize_account(account, None, None)
 
 
@@ -167,10 +338,10 @@ async def update_account(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Account not found")
     # Re-read post-commit so the response resolves the institution/display
     # name pair exactly like GET (update_account leaves the row expired).
-    account = await account_service.get_account(session, account_id, ctx.workspace.id)
+    account = await account_service.get_account_with_balances(session, account_id, ctx.workspace.id)
     if not account:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Account not found")
-    return account_service.serialize_account(account, None, None, account.connection)
+    return account
 
 
 @router.delete("/{account_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -210,6 +381,11 @@ async def reopen_account(
 ):
     try:
         account = await account_service.reopen_account(session, account_id, ctx.workspace.id)
+    except account_service.AccountConnectionBusyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "connection_busy", "message": str(exc)},
+        ) from exc
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
     if not account:

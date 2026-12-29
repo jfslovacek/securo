@@ -26,7 +26,39 @@ def sanitize_filename(filename: str) -> str:
     return f"{name}.{ext}" if ext else name
 
 
-def _validate_file(filename: str, content_type: str, size: int) -> None:
+_SERVED_TYPES = {
+    "pdf": "application/pdf",
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "png": "image/png",
+    "gif": "image/gif",
+    "webp": "image/webp",
+    "heic": "image/heic",
+}
+
+
+def served_content_type(filename: str) -> str:
+    """The type a stored file is served as, from its extension alone.
+
+    Never the type the upload claimed: HTML sent as `invoice.pdf` with
+    `text/html` would otherwise open as a page on the app's origin.
+    """
+    ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+    return _SERVED_TYPES.get(ext, "application/octet-stream")
+
+
+def served_headers(filename: str) -> dict[str, str]:
+    """How a stored file is handed over: shown in place when it's an image or a PDF, downloaded otherwise.
+
+    Anything else (an XML file, say) is never rendered on the app's origin:
+    it goes out as bytes to save, and the browser is told not to guess
+    another type for it (ADR 0036).
+    """
+    disposition = "inline" if served_content_type(filename) != "application/octet-stream" else "attachment"
+    return {"Content-Disposition": f'{disposition}; filename="{filename}"', "X-Content-Type-Options": "nosniff"}
+
+
+def _validate_file(filename: str, size: int) -> None:
     settings = get_settings()
 
     max_bytes = settings.storage_max_file_size_mb * 1024 * 1024
@@ -60,11 +92,10 @@ async def upload_attachment(
     user_id: uuid.UUID,
     transaction_id: uuid.UUID,
     filename: str,
-    content_type: str,
     data: bytes,
 ) -> TransactionAttachment:
     filename = sanitize_filename(filename)
-    _validate_file(filename, content_type, len(data))
+    _validate_file(filename, len(data))
     await _verify_transaction_in_workspace(session, transaction_id, workspace_id)
 
     settings = get_settings()
@@ -84,7 +115,7 @@ async def upload_attachment(
     storage_key = f"{workspace_id}/{transaction_id}/{prefix}_{filename}"
 
     storage = get_storage_provider()
-    stored = await storage.upload(storage_key, data, content_type)
+    stored = await storage.upload(storage_key, data, served_content_type(filename))
 
     attachment = TransactionAttachment(
         workspace_id=workspace_id,
@@ -173,14 +204,26 @@ async def cleanup_attachment_files(
     session: AsyncSession, transaction_ids: list[uuid.UUID]
 ) -> None:
     """Delete storage files for all attachments belonging to the given transactions."""
+    await delete_storage_files(await attachment_storage_keys(session, transaction_ids))
+
+
+async def attachment_storage_keys(
+    session: AsyncSession, transaction_ids: list[uuid.UUID]
+) -> list[str]:
+    """The storage keys of the given transactions' attachments, read while
+    their rows still exist, for a caller that removes the files only once
+    the rows' deletion has committed."""
     if not transaction_ids:
-        return
+        return []
     result = await session.execute(
         select(TransactionAttachment.storage_key).where(
             TransactionAttachment.transaction_id.in_(transaction_ids)
         )
     )
-    storage_keys = [row[0] for row in result.all()]
+    return [row[0] for row in result.all()]
+
+
+async def delete_storage_files(storage_keys: list[str]) -> None:
     if not storage_keys:
         return
     storage = get_storage_provider()

@@ -3,15 +3,23 @@ import uuid
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import AsyncGenerator
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 # --- Agents test setup (must run BEFORE app.main is imported) ---------------
 # Force the optional agents feature on for the test process so the routes
 # are mounted and the agent models are reachable. Provide deterministic
 # JWT/MCP secrets so test fixtures can mint tokens.
 os.environ.setdefault("AGENTS_ENABLED", "true")
-os.environ.setdefault("AGENTS_MCP_JWT_SECRET", "test-secret-not-for-production")
+os.environ.setdefault("AGENTS_MCP_JWT_SECRET", "test-secret-not-for-production-32-bytes")
 os.environ.setdefault("AGENTS_BUILTIN_MCP_URL", "http://test-mcp:8765/mcp")
+# Tests use synthetic credentials, never local deployment secrets. Explicit
+# Settings(_secrets_dir=...) tests still exercise secret-file loading.
+os.environ["SECRET_KEY"] = "synthetic-test-signing-key-not-for-production"
+# Pluggy's webhook is mounted only with a signing secret (ADR 0004): the test
+# process sets one so the route is covered by the write-gate and contract
+# sweeps. tests/test_pluggy_webhook.py checks the app without it.
+os.environ.setdefault("PLUGGY_WEBHOOK_SECRET", "whsec_" + "0" * 64)
+os.environ["CREDENTIALS_DIRECTORY"] = ""
 
 # pgvector's Vector type only compiles on PostgreSQL. Tests use SQLite, so
 # we shim it with JSON before any model module imports it. Production runs
@@ -41,15 +49,20 @@ setattr(_pgv, "Vector", _VectorJSON)
 import pytest  # noqa: E402
 import pytest_asyncio  # noqa: E402
 from httpx import ASGITransport, AsyncClient  # noqa: E402
+from sqlalchemy import event, text  # noqa: E402
+from sqlalchemy.dialects.postgresql import UUID  # noqa: E402
+from sqlalchemy.ext.compiler import compiles  # noqa: E402
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine, async_sessionmaker  # noqa: E402
 
 from app.core.database import Base, get_async_session  # noqa: E402
 from app.main import app  # noqa: E402
+from fastapi_users_db_sqlalchemy.generics import GUID  # noqa: E402
 from app.models.user import User  # noqa: E402
 from app.models.passkey import UserPasskey  # noqa: E402,F401
 from app.models.category import Category  # noqa: E402
 from app.models.bank_connection import BankConnection  # noqa: E402
 from app.models.account import Account  # noqa: E402
+from app.models.account_card import AccountCard  # noqa: E402,F401
 from app.models.transaction import Transaction  # noqa: E402
 from app.models.rule import Rule  # noqa: E402
 from app.models.asset import Asset  # noqa: E402,F401
@@ -74,13 +87,11 @@ from app.agents.models import (  # noqa: E402,F401
     LlmUsage,
 )
 
-# Use SQLite for tests — fast, no external dependency.
-# Keep the DB file off the bind-mounted project dir (macOS bind mounts
-# have known SQLite locking/journal quirks under aiosqlite) — /tmp is a
-# tmpfs inside the container. StaticPool + a single shared connection
-# is required so async fixtures and tests running on the shared
-# session-scoped event loop see the same in-memory schema state.
+# In-memory SQLite keeps tests independent of external databases and other
+# workers. StaticPool shares the connection across fixtures and tests on the
+# session-scoped event loop so they see the same schema state.
 from sqlalchemy.pool import StaticPool  # noqa: E402
+from tests.pg_teardown import run_teardown  # noqa: E402
 
 TEST_DATABASE_URL = "sqlite+aiosqlite:///:memory:"
 
@@ -93,10 +104,51 @@ engine = create_async_engine(
 TestSessionLocal = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
 
-# SQLite doesn't support PostgreSQL UUID type natively — SQLAlchemy handles the
-# mapping automatically when we create tables via Base.metadata (it converts
-# PostgreSQL UUID to CHAR(32)). We just need to make sure we use string-based
-# UUID comparisons.
+# The income/expenses report buckets its periods with PostgreSQL's `to_char`
+# (and `extract` for weekly). SQLite has neither, so register a minimal
+# emulation of the formats the report uses (daily, monthly, yearly) on the
+# test engine. Weekly is left out: SQLite cannot compile `extract('isoyear')`,
+# and its label helper is covered by the pure-function tests.
+def sqlite_to_char(value, fmt):
+    if value is None:
+        return None
+    year, month, day = str(value)[:10].split("-")
+    if fmt == "YYYY-MM-DD":
+        return f"{year}-{month}-{day}"
+    if fmt == "YYYY-MM":
+        return f"{year}-{month}"
+    if fmt == "YYYY":
+        return year
+    return str(value)[:10]
+
+
+@event.listens_for(engine.sync_engine, "connect")
+def _register_sqlite_to_char(dbapi_connection, _connection_record):
+    dbapi_connection.create_function("to_char", 2, sqlite_to_char)
+
+
+# SQLite gives the PostgreSQL UUID type numeric affinity, corrupting UUID hex
+# that looks like a number. Keep its normal bind/result handling but store text;
+# the dialect-specific hook leaves PostgreSQL's native UUID DDL unchanged.
+@compiles(UUID, "sqlite")
+def _compile_sqlite_uuid(type_, compiler, **kw):
+    return "CHAR(32)"
+
+
+# `users.id` is fastapi-users' GUID, which SQLite stores dashed while the
+# columns that point at it store hex, so `users.id = transactions.user_id`
+# never matched here although it does on PostgreSQL (both are `uuid` there).
+# Store it as hex too; reading it back accepts either form.
+_guid_bind = GUID.process_bind_param
+
+
+def _guid_bind_hex(self, value, dialect):
+    if value is None or dialect.name == "postgresql":
+        return _guid_bind(self, value, dialect)
+    return (value if isinstance(value, uuid.UUID) else uuid.UUID(str(value))).hex
+
+
+GUID.process_bind_param = _guid_bind_hex
 
 
 @pytest_asyncio.fixture(scope="session", loop_scope="session", autouse=True)
@@ -107,12 +159,6 @@ async def setup_database():
     yield
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.drop_all)
-    # Clean up test db file
-    import os
-    try:
-        os.remove("/tmp/securo_test.db")
-    except FileNotFoundError:
-        pass
 
 
 @pytest_asyncio.fixture
@@ -125,16 +171,85 @@ async def session() -> AsyncGenerator[AsyncSession, None]:
 
 
 @pytest_asyncio.fixture
+async def postgres_sessions():
+    """Give each PostgreSQL test its own schema, including under xdist."""
+    url = os.environ.get("POSTGRES_TEST_URL")
+    if not url:
+        if os.environ.get("CI"):
+            pytest.fail("CI must supply POSTGRES_TEST_URL for PostgreSQL tests")
+        pytest.skip("isolated PostgreSQL not configured")
+    schema = f"postgres_test_{uuid.uuid4().hex}"
+    pg_engine = create_async_engine(url)
+    scoped = pg_engine.execution_options(schema_translate_map={None: schema})
+    try:
+        async with pg_engine.begin() as conn:
+            await conn.execute(text(f'CREATE SCHEMA "{schema}"'))
+        async with scoped.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        yield async_sessionmaker(scoped, expire_on_commit=False)
+    finally:
+        try:
+            await run_teardown(pg_engine, f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        finally:
+            await pg_engine.dispose()
+
+
+@pytest_asyncio.fixture
 async def clean_db(session: AsyncSession):
     """Clean all data between tests."""
-    for table in reversed(Base.metadata.sorted_tables):
-        await session.execute(table.delete())
+    import aiosqlite
+
+    assert not (session.new or session.dirty or session.deleted), (
+        "clean_db requires a fresh session without pending ORM changes"
+    )
+    # Batch the same deletes into one driver round trip. An explicit BEGIN keeps
+    # cleanup atomic: executescript otherwise runs each delete in autocommit.
+    statements = ";\n".join(
+        str(table.delete().compile(dialect=engine.dialect))
+        for table in reversed(Base.metadata.sorted_tables)
+    )
+    connection = await session.connection()
+    raw = await connection.get_raw_connection()
+    driver = raw.driver_connection
+    assert isinstance(driver, aiosqlite.Connection)
+    # executescript implicitly commits an existing SQLite transaction. Fail
+    # before touching data if a caller violates this fixture's fresh-session contract.
+    assert not driver.in_transaction, "clean_db requires a fresh session without a transaction"
+    async with driver.executescript("BEGIN;\n" + statements):
+        pass
     await session.commit()
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _fast_password_hashes():
+    """Exercise real password hashing, verification and upgrades at test-only costs."""
+    import bcrypt
+    from pwdlib.hashers.argon2 import Argon2Hasher
+
+    gensalt = bcrypt.gensalt
+
+    def _test_gensalt(*args, **kwargs):
+        if args or kwargs:
+            return gensalt(*args, **kwargs)
+        return gensalt(rounds=4)
+
+    def _test_argon2_hasher(*args, **kwargs):
+        # Explicit constructor calls retain all production parameter defaults.
+        if args or kwargs:
+            return Argon2Hasher(*args, **kwargs)
+        return Argon2Hasher(time_cost=1, memory_cost=8, parallelism=1)
+
+    with patch("bcrypt.gensalt", _test_gensalt), \
+         patch("fastapi_users.password.Argon2Hasher", _test_argon2_hasher):
+        yield
+
+
 async def override_get_async_session() -> AsyncGenerator[AsyncSession, None]:
+    from app.core.app_clock import use_timezone
+
     async with TestSessionLocal() as session:
-        yield session
+        async with use_timezone(session):
+            yield session
 
 
 # Override the dependency
@@ -361,6 +476,7 @@ async def test_categories(session: AsyncSession, test_user: User) -> list[Catego
             icon=icon,
             color=color,
             is_system=True,
+            is_income=name == "Receita",
         )
         session.add(cat)
         categories.append(cat)
@@ -434,6 +550,7 @@ async def test_transactions(
             date=dt,
             type=typ,
             source="manual",
+            currency=test_account.currency,
             created_at=datetime.now(timezone.utc),
         )
         session.add(txn)
@@ -556,21 +673,144 @@ async def test_user_with_2fa(session: AsyncSession, clean_db) -> User:
 
 
 @pytest.fixture(autouse=True)
+def _fresh_timezone_cache():
+    """One test's saved timezone must never leak into the next through the cache."""
+    from app.core.app_clock import invalidate_timezone_cache
+
+    invalidate_timezone_cache()
+    yield
+    invalidate_timezone_cache()
+
+
+class _InMemoryRedis:
+    """The few Redis commands the app uses beyond rate limiting, in memory."""
+
+    def __init__(self):
+        self.kv: dict[str, str] = {}
+        self.hashes: dict[str, dict[str, str]] = {}
+        self.streams: dict[str, list[tuple[str, dict[str, str]]]] = {}
+        self.sets: dict[str, set[str]] = {}
+        self._seq = 0
+
+    async def get(self, key):
+        return self.kv.get(key)
+
+    async def set(self, key, value, ex=None, nx=False, **_):
+        if nx and key in self.kv:
+            return None
+        self.kv[key] = str(value)
+        return True
+
+    async def delete(self, *keys):
+        n = 0
+        for key in keys:
+            # Like Redis, DEL removes a key of any type.
+            found = [store.pop(key, None) is not None for store in (self.kv, self.hashes, self.streams, self.sets)]
+            n += int(any(found))
+        return n
+
+    async def eval(self, script, numkeys, *args):
+        # The two compare-and-set scripts of app.agents.runtime.runs, done
+        # in one step as Redis runs a script.
+        keys, argv = args[:numkeys], args[numkeys:]
+        if self.kv.get(keys[0]) != str(argv[0]):
+            return 0
+        if "'SET'" not in script:
+            self.kv.pop(keys[0])
+            return 1
+        holder = self.hashes.get(keys[1], {})
+        now, stale_after = float(argv[3]), float(argv[4])
+        if holder.get("status") == "running" and now - float(holder.get("heartbeat") or 0) <= stale_after:
+            return 0  # the holder is alive after all
+        self.kv[keys[0]] = str(argv[1])
+        return 1
+
+    async def hset(self, key, field=None, value=None, mapping=None):
+        h = self.hashes.setdefault(key, {})
+        if mapping:
+            h.update({k: str(v) for k, v in mapping.items()})
+        if field is not None:
+            h[field] = str(value)
+        return 1
+
+    async def hgetall(self, key):
+        return dict(self.hashes.get(key, {}))
+
+    async def sadd(self, key, *members):
+        bucket = self.sets.setdefault(key, set())
+        before = len(bucket)
+        bucket.update(str(m) for m in members)
+        return len(bucket) - before
+
+    async def srem(self, key, *members):
+        bucket = self.sets.get(key, set())
+        n = sum(1 for m in members if str(m) in bucket)
+        bucket.difference_update(str(m) for m in members)
+        return n
+
+    async def smembers(self, key):
+        return set(self.sets.get(key, set()))
+
+    async def xadd(self, key, fields, **_):
+        self._seq += 1
+        entry_id = f"{self._seq}-0"
+        self.streams.setdefault(key, []).append((entry_id, dict(fields)))
+        return entry_id
+
+    async def xread(self, streams, block=None, count=None):
+        import asyncio as _asyncio
+
+        (key, last), = streams.items()
+
+        def after():
+            seq = int(str(last).split("-")[0])
+            return [e for e in self.streams.get(key, []) if int(e[0].split("-")[0]) > seq][: count or None]
+
+        waited = 0.0
+        found = after()
+        while not found and block and waited * 1000 < block:
+            await _asyncio.sleep(0.01)
+            waited += 0.01
+            found = after()
+        return [[key, found]] if found else []
+
+
+@pytest.fixture(autouse=True)
+def _run_sessions_on_the_test_database():
+    """Agent runs open their own database session (ADR 0068): on the test one."""
+    with patch("app.agents.runtime.runs._session_factory", lambda: TestSessionLocal()):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def _mock_redis():
     """Provide a no-op Redis mock so rate limiting never blocks tests."""
     mock = AsyncMock()
-    # Pipeline mock that always reports 0 prior requests (never rate-limits)
-    pipe_mock = AsyncMock()
-    pipe_mock.zremrangebyscore = AsyncMock()
-    pipe_mock.zcard = AsyncMock()
-    pipe_mock.zadd = AsyncMock()
-    pipe_mock.expire = AsyncMock()
+    # Pipeline commands are synchronous/chained on redis-py's pipeline; only
+    # execute() is awaited. Match that contract so requests create no unawaited
+    # mock coroutines, while still reporting zero prior requests.
+    pipe_mock = MagicMock()
+    pipe_mock.zremrangebyscore = MagicMock(return_value=pipe_mock)
+    pipe_mock.zcard = MagicMock(return_value=pipe_mock)
+    pipe_mock.zadd = MagicMock(return_value=pipe_mock)
+    pipe_mock.expire = MagicMock(return_value=pipe_mock)
     pipe_mock.execute = AsyncMock(return_value=[0, 0, True, True])
     mock.pipeline = lambda: pipe_mock
-    # Key-value ops for 2FA temp tokens
-    mock.get = AsyncMock(return_value=None)
-    mock.set = AsyncMock()
-    mock.delete = AsyncMock()
+    # Key-value, hash and stream ops kept in memory: 2FA temp tokens, and the
+    # agent runs (ADR 0068), which follow a run through a stream.
+    store = _InMemoryRedis()
+    mock.get = AsyncMock(side_effect=store.get)
+    mock.set = AsyncMock(side_effect=store.set)
+    mock.delete = AsyncMock(side_effect=store.delete)
+    mock.expire = AsyncMock(return_value=True)
+    mock.hset = AsyncMock(side_effect=store.hset)
+    mock.eval = AsyncMock(side_effect=store.eval)
+    mock.hgetall = AsyncMock(side_effect=store.hgetall)
+    mock.xadd = AsyncMock(side_effect=store.xadd)
+    mock.xread = AsyncMock(side_effect=store.xread)
+    mock.sadd = AsyncMock(side_effect=store.sadd)
+    mock.srem = AsyncMock(side_effect=store.srem)
+    mock.smembers = AsyncMock(side_effect=store.smembers)
 
     async def _fake_get_redis():
         return mock
@@ -582,7 +822,7 @@ def _mock_redis():
 
     with patch("app.core.redis.get_redis", _fake_get_redis), \
          patch("app.core.rate_limit.get_redis", _fake_get_redis), \
-         patch("app.api.custom_auth.get_redis", _fake_get_redis), \
+         patch("app.services.session_service.get_redis", _fake_get_redis), \
          patch("app.api.two_factor.get_redis", _fake_get_redis):
         yield mock
 
@@ -592,11 +832,25 @@ def _mock_redis():
 @pytest.fixture(autouse=True)
 def _no_external_fx_sync():
     """Prevent tests from hitting the real OpenExchangeRates API."""
-    with patch("app.services.fx_rate_service._provider") as mock_provider:
+    from app.services.fx_rate_service import reset_fx_failure_cache
+
+    reset_fx_failure_cache()
+    with patch("app.services.fx_rate_service.OpenExchangeRatesProvider") as provider_class:
+        mock_provider = provider_class.return_value
         mock_provider.name = "test"
         mock_provider.fetch_latest = AsyncMock(return_value={})
         mock_provider.fetch_historical = AsyncMock(return_value={})
         yield
+    reset_fx_failure_cache()
+
+
+@pytest.fixture(autouse=True)
+def recurring_detection_queue():
+    """Syncs and imports queue a recurring detection run after they commit
+    (ADR 0077). Never on a real broker in tests: this mock stands for it, and
+    tests that check the queueing take it by name."""
+    with patch("app.tasks.recurring_tasks.detect_recurring_on_new_transactions.delay") as delay:
+        yield delay
 
 
 @pytest.fixture(autouse=True)

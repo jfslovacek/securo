@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next'
 import { useTheme } from 'next-themes'
 import { setup, auth as authApi } from '@/lib/api'
 import { resolveSupportedLang, SUPPORTED_LANGS } from '@/lib/i18n'
+import { markLanguageChosen } from '@/lib/account-language'
 import { useAuth } from '@/contexts/auth-context'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -19,7 +20,7 @@ import {
 } from '@/components/ui/select'
 import { AuthBrandPanel } from '@/components/auth-brand-panel'
 import { cn } from '@/lib/utils'
-import { Sun, Moon, Globe } from 'lucide-react'
+import { Sun, Moon, Monitor, Globe } from 'lucide-react'
 import { ShellLogo } from '@/components/shell-logo'
 
 export default function SetupPage() {
@@ -68,7 +69,6 @@ export default function SetupPage() {
     setIsLoading(true)
     try {
       const { access_token } = await setup.createAdmin(email, password, currency, name, currentLang)
-      localStorage.removeItem('onboarding_completed')
       loginWithToken(access_token)
       navigate('/')
     } catch {
@@ -111,7 +111,7 @@ export default function SetupPage() {
                   <Globe size={14} />
                   {t('setup.language')}
                 </Label>
-                <Select value={currentLang} onValueChange={(lng) => i18n.changeLanguage(lng)}>
+                <Select value={currentLang} onValueChange={(lng) => { markLanguageChosen(); void i18n.changeLanguage(lng) }}>
                   <SelectTrigger className="w-full">
                     <SelectValue />
                   </SelectTrigger>
@@ -150,6 +150,19 @@ export default function SetupPage() {
                     )}
                   >
                     <Moon size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTheme('system')}
+                    title={t('settings.themeSystem')}
+                    className={cn(
+                      'p-1.5 rounded transition-colors',
+                      theme === 'system'
+                        ? 'bg-primary/15 text-primary'
+                        : 'text-muted-foreground hover:text-foreground'
+                    )}
+                  >
+                    <Monitor size={14} />
                   </button>
                 </div>
               </div>

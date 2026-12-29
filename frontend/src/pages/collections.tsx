@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
@@ -39,7 +39,7 @@ export default function CollectionsPage() {
   })
   const { data: wallets } = useQuery({
     queryKey: ['asset-groups'],
-    queryFn: assetGroupsApi.list,
+    queryFn: () => assetGroupsApi.list(),
   })
 
   const invalidate = () => queryClient.invalidateQueries({ queryKey: ['collections'] })
@@ -75,7 +75,7 @@ export default function CollectionsPage() {
         title={t('collections.title')}
         action={
           <Button onClick={() => { setEditing(null); setDialogOpen(true) }}>
-            <Plus size={16} className="mr-1.5" />
+            <Plus size={16} className="me-1.5" />
             {t('collections.add')}
           </Button>
         }
@@ -93,14 +93,14 @@ export default function CollectionsPage() {
         ) : (
           <div className="divide-y divide-border/40">
             {list.map((c) => (
-              <div key={c.id} className="flex items-center gap-4 px-5 py-3.5 hover:bg-muted/30 transition-colors">
+              <div key={c.id} className="flex items-center gap-3 px-4 py-3.5 transition-colors hover:bg-muted/30 sm:gap-4 sm:px-5">
                 <span className="h-8 w-8 shrink-0 rounded-lg" style={{ backgroundColor: `${c.color}22` }}>
                   <span className="flex h-full w-full items-center justify-center">
                     <FolderOpen size={16} style={{ color: c.color }} />
                   </span>
                 </span>
                 <div className="flex-1 min-w-0">
-                  <p className="text-sm font-medium text-foreground truncate">{c.name}</p>
+                  <p className="break-words text-sm font-medium text-foreground sm:truncate">{c.name}</p>
                   <p className="text-xs text-muted-foreground">
                     {t('collections.accountCount', { count: c.account_count })}
                     {c.wallet_count > 0 && ` · ${t('collections.walletCount', { count: c.wallet_count })}`}
@@ -168,12 +168,14 @@ function CollectionDialog({
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [selectedWallets, setSelectedWallets] = useState<Set<string>>(new Set())
 
-  useEffect(() => {
+  const [formSource, setFormSource] = useState<{ collection: typeof collection; open: typeof open } | null>(null)
+  if (!formSource || formSource.collection !== collection || formSource.open !== open) {
+    setFormSource({ collection, open })
     setName(collection?.name ?? '')
     setColor(collection?.color ?? SWATCHES[0])
     setSelected(new Set(collection?.account_ids ?? []))
     setSelectedWallets(new Set(collection?.wallet_ids ?? []))
-  }, [collection, open])
+  }
 
   const toggleIn = (setter: typeof setSelected) => (id: string) =>
     setter((prev) => {
@@ -191,13 +193,14 @@ function CollectionDialog({
         <DialogHeader>
           <DialogTitle>{collection ? t('collections.edit') : t('collections.add')}</DialogTitle>
         </DialogHeader>
+        {/* DialogContent is a grid: min-w-0 stops this form growing to its widest row. */}
         <form
           onSubmit={(e) => {
             e.preventDefault()
             if (!name.trim()) return
             onSave({ name: name.trim(), color, account_ids: [...selected], wallet_ids: [...selectedWallets] })
           }}
-          className="space-y-4"
+          className="space-y-4 min-w-0"
         >
           <div className="space-y-1.5">
             <Label>{t('collections.name')}</Label>

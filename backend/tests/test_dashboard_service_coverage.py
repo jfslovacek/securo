@@ -31,10 +31,20 @@ from app.services.dashboard_service import (
     get_summary,
 )
 
+from tests.conftest import sqlite_to_char
+
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def projection_today(monkeypatch):
+    """Keep current-month projection cases away from the last day of a month."""
+    today = date(2026, 1, 15)
+    monkeypatch.setattr("app.services.dashboard_service.app_today", lambda: today)
+    return today
 
 
 async def _seed_fx(session, today=None):
@@ -384,18 +394,17 @@ async def test_daily_deltas_multi_currency(session, test_user, test_workspace):
 
 
 @pytest.mark.asyncio
-async def test_balance_history_with_future_projections(session, test_user, test_workspace):
-    today = date.today()
+async def test_balance_history_with_future_projections(
+    session, test_user, test_workspace, projection_today
+):
+    today = projection_today
     month_start = today.replace(day=1)
     acc = await _make_account(session, test_user.id, test_workspace.id, currency="BRL")
     await _add_txn(session, test_user.id, acc.id, test_workspace.id, 1000, "credit", month_start, source="opening_balance")
 
     # Daily recurring whose next occurrence is in the future -> future days
-    # get projection deltas (lines 979-985). Skip on the last day of the month
-    # when no future days remain.
+    # get projection deltas even when the suite runs at a month boundary.
     next_day = today + timedelta(days=1)
-    if next_day.month != today.month:
-        pytest.skip("no future days left in current month")
     rec = RecurringTransaction(
         id=uuid.uuid4(), user_id=test_user.id, workspace_id=test_workspace.id,
         description="Daily", amount=Decimal("5"), type="credit",
@@ -407,46 +416,41 @@ async def test_balance_history_with_future_projections(session, test_user, test_
 
     history = await get_balance_history(session, test_workspace.id, test_user.id, month=month_start)
     assert len(history.current) > 0
-    assert len(history.previous) > 0
+    assert len(history.baseline) == len(history.current)
 
 
 def test_signed_expr_helpers_smoke():
     """The signed-amount SQL expression helpers compile without a bound query.
-    Covers the empty-currency branch of _signed_balance_expr and
-    _signed_primary_expr (used elsewhere / kept for reuse)."""
+    Covers the shared account-currency expressions and _signed_primary_expr
+    (used elsewhere / kept for reuse)."""
+    from app.services._query_filters import (
+        amount_in_account_currency,
+        signed_amount_expr,
+    )
     from app.services.dashboard_service import (
-        _signed_balance_expr,
         _signed_primary_expr,
         _primary_amount_expr,
     )
 
-    # Empty currency arg -> simple effective=amount branch
-    expr_empty = _signed_balance_expr("")
-    expr_cur = _signed_balance_expr("BRL")
+    expr_amount = amount_in_account_currency("BRL")
+    expr_signed = signed_amount_expr("BRL")
     expr_primary = _signed_primary_expr()
     expr_amt = _primary_amount_expr()
     # They should be SQLAlchemy ColumnElements that render to SQL strings
-    assert all(str(e) for e in (expr_empty, expr_cur, expr_primary, expr_amt))
+    assert all(str(e) for e in (expr_amount, expr_signed, expr_primary, expr_amt))
 
 
 async def _register_sqlite_to_char(session):
-    """Register a SQLite UDF emulating Postgres to_char(date, 'YYYY-MM').
+    """Register a SQLite UDF emulating Postgres to_char(date, fmt).
 
     get_monthly_trend uses func.to_char which only exists on Postgres in
     production. To exercise that code path under the SQLite test backend
-    we install a matching scalar function on the underlying connection.
+    we install the shared conftest emulation on the underlying connection.
     """
-    def _to_char(value, fmt):
-        if value is None:
-            return None
-        # value comes through as an ISO date/datetime string
-        s = str(value)
-        return s[:7]  # 'YYYY-MM'
-
     raw = await session.connection()
 
     def _install(dbapi_conn):
-        dbapi_conn.create_function("to_char", 2, _to_char)
+        dbapi_conn.create_function("to_char", 2, sqlite_to_char)
 
     await raw.run_sync(lambda conn: _install(conn.connection.dbapi_connection))
 
@@ -470,14 +474,11 @@ async def test_monthly_trend(session, test_user, test_workspace):
 
 @pytest.mark.asyncio
 async def test_summary_current_month_projection_only_adjusts_projected_balance(
-    session, test_user, test_workspace
+    session, test_user, test_workspace, projection_today
 ):
     """Future recurring rows affect projected, never current, balance."""
-    today = date.today()
+    today = projection_today
     month_start = today.replace(day=1)
-    # Only run when there's at least one future day in the month.
-    if (month_start + timedelta(days=40)).replace(day=1) - timedelta(days=1) <= today:
-        pytest.skip("no future days left in current month")
 
     acc = await _make_account(session, test_user.id, test_workspace.id, currency="BRL")
     await _add_txn(session, test_user.id, acc.id, test_workspace.id, 1000, "credit", month_start, source="opening_balance")
@@ -599,3 +600,50 @@ async def test_balance_at_multi_currency_conversion(session, test_user, test_wor
     total = await _balance_at(session, test_workspace.id, today, primary_currency_hint="BRL")
     # 500 BRL + (100 USD * 5.0 = 500 BRL) = 1000
     assert total == pytest.approx(1000.0, abs=5.0)
+
+
+@pytest.mark.asyncio
+async def test_summary_splits_cash_from_investment_accounts(session, test_user, test_workspace):
+    """Cash (checking/savings/wallet) must not include brokerage investment accounts.
+
+    Net worth (total_balance) still includes investment accounts; they are just
+    labelled separately so the UI never calls them available cash (#959).
+    """
+    today = date.today()
+    checking = await _make_account(
+        session, test_user.id, test_workspace.id, acc_type="checking", name="Checking",
+    )
+    savings = await _make_account(
+        session, test_user.id, test_workspace.id, acc_type="savings", name="Savings",
+    )
+    wallet = await _make_account(
+        session, test_user.id, test_workspace.id, acc_type="wallet", name="Cash",
+    )
+    investment = await _make_account(
+        session, test_user.id, test_workspace.id, acc_type="investment", name="Broker",
+    )
+    await _add_txn(
+        session, test_user.id, checking.id, test_workspace.id, 1000, "credit", today,
+        source="opening_balance",
+    )
+    await _add_txn(
+        session, test_user.id, savings.id, test_workspace.id, 500, "credit", today,
+        source="opening_balance",
+    )
+    await _add_txn(
+        session, test_user.id, wallet.id, test_workspace.id, 50, "credit", today,
+        source="opening_balance",
+    )
+    await _add_txn(
+        session, test_user.id, investment.id, test_workspace.id, 8000, "credit", today,
+        source="opening_balance",
+    )
+
+    summary = await get_summary(session, test_workspace.id, test_user.id, month=today.replace(day=1))
+
+    assert summary.cash_balance.get("BRL") == pytest.approx(1550.0)
+    assert summary.cash_balance_primary == pytest.approx(1550.0)
+    assert summary.investment_accounts.get("BRL") == pytest.approx(8000.0)
+    assert summary.investment_accounts_primary == pytest.approx(8000.0)
+    # Net worth still includes investment accounts (no assets in this fixture).
+    assert summary.total_balance.get("BRL") == pytest.approx(9550.0)

@@ -52,6 +52,15 @@ def _serialize_messages(messages: list[ChatMessage]) -> list[dict]:
                 blocks.append({"type": "tool_use", "id": tc.id, "name": tc.name, "input": tc.arguments})
             out.append({"role": "assistant", "content": blocks})
             continue
+        if m.images:
+            image_blocks: list[dict] = [
+                {"type": "image", "source": {"type": "base64", "media_type": img.media_type, "data": img.data}}
+                for img in m.images
+            ]
+            if m.content:
+                image_blocks.append({"type": "text", "text": m.content})
+            out.append({"role": m.role, "content": image_blocks})
+            continue
         out.append({"role": m.role, "content": m.content or ""})
     return out
 
@@ -98,11 +107,12 @@ class AnthropicProvider(LLMProvider):
     ) -> AsyncIterator[ChatChunk]:
         url = f"{self.base_url.rstrip('/')}/messages"
         system, rest = _split_system(messages)
+        # `temperature` is intentionally not sent: current Claude models reject it
+        # with "temperature is deprecated for this model" (issue #542).
         payload: dict = {
             "model": model,
             "messages": _serialize_messages(rest),
             "max_tokens": max_tokens or 4096,
-            "temperature": temperature,
             "stream": True,
         }
         if system:

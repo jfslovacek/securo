@@ -1,34 +1,60 @@
 # backend/app/services/rule_service.py
 import uuid
-from typing import Any, Optional, cast
+from collections.abc import Collection, Iterable, Mapping
+from dataclasses import dataclass, field
+from typing import Optional
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only
 
-from app.models.rule import Rule
+from app.models.asset import Asset
 from app.models.category import Category
+from app.models.group import Group, GroupMember
+from app.models.category_group import CategoryGroup
 from app.models.payee import Payee
-from app.models.transaction import Transaction
+from app.models.rule import Rule
+from app.models.transaction import Transaction, provider_category_text
+from app.models.transaction_split import TransactionSplit
+from app.models.workspace import Workspace
+from app.models.transaction_category_line import TransactionCategoryLine
 
+from app.services.module_service import ModuleId, resolve_modules
 from app.schemas.rule import (
+    RuleAssetLink,
     RuleCreate,
     RuleExportPayload,
     RuleImportResponse,
     RulePreviewItem,
+    RulePreviewLink,
+    RuleGroupShare,
     RulePreviewResponse,
     RuleUpdate,
 )
-
-from app.services.category_service import get_hidden_category_ids
-
+from app.schemas.transaction_split import TransactionSplitInput, TransactionSplitsInput
+from app.services import (
+    asset_income_service,
+    notification_service,
+    rule_asset_links,
+    split_service,
+)
+from app.services.category_defaults import (
+    CATEGORY_TO_GROUP,
+    DEFAULT_CATEGORIES,
+    DEFAULT_GROUPS,
+    default_category_source_keys,
+    default_group_source_keys,
+    localized_name,
+    name_variants,
+)
+from app.services.category_service import get_assignable_category_ids
 from app.services.rule_engine import (
+    NOTES_MAX_LENGTH,
     apply_rule_actions,
+    canonical_uuid_str,
     compile_rule_regex,
     evaluate_conditions,
 )
-
-from app.services.category_service import DEFAULT_CATEGORIES_I18N
 
 
 class DuplicateRuleError(Exception):
@@ -37,14 +63,29 @@ class DuplicateRuleError(Exception):
 
 
 _ALLOWED_CONDITION_FIELDS = {
-    "description", "payee", "notes", "amount", "type", "account_id", "payee_id", "date",
+    "description", "payee", "notes", "amount", "type", "account_id", "payee_id",
+    "category_id", "category_group_id", "date", "status", "provider_category",
 }
+_CATEGORY_CONDITION_FIELDS = {"category_id", "category_group_id"}
+_CATEGORY_CONDITION_OPS = {"equals", "not_equals"}
+# Status is a closed set, so only equality makes sense and the value must be one
+# of the statuses a transaction can carry.
+_STATUS_CONDITION_OPS = {"equals", "not_equals"}
+_STATUS_CONDITION_VALUES = {"pending", "posted"}
 _ALLOWED_CONDITION_OPS = {
     "contains", "not_contains", "equals", "not_equals", "starts_with",
     "ends_with", "regex", "gt", "gte", "lt", "lte",
 }
 _ALLOWED_ACTION_OPS = {
     "set_category", "set_payee", "set_description", "append_notes", "ignore",
+    "hide_from_dashboard",
+    "add_to_group", "link_to_asset",
+}
+# The provider category is free text, so a numeric comparison would read the
+# label as 0 and match every row, including those without provider data.
+_PROVIDER_CATEGORY_CONDITION_OPS = {
+    "contains", "not_contains", "equals", "not_equals", "starts_with",
+    "ends_with", "regex",
 }
 
 
@@ -69,17 +110,81 @@ def _flatten_conditions(conditions: list) -> list:
     return leaves
 
 
-async def _validate_rule_definition(
+async def validate_rule_definition(
     session: AsyncSession,
     workspace_id: uuid.UUID,
     conditions: list,
     actions: list,
+    *,
+    user_id: uuid.UUID | None = None,
 ) -> None:
+    """Refuse a rule the engine cannot run. `user_id` is the rule's owner,
+    who shares the rows an `add_to_group` action adds to its group."""
     for condition in _flatten_conditions(conditions):
         field = _rule_item_value(condition, "field")
         op = _rule_item_value(condition, "op")
-        if field not in _ALLOWED_CONDITION_FIELDS or op not in _ALLOWED_CONDITION_OPS:
-            raise ValueError("Invalid rule condition")
+        if field not in _ALLOWED_CONDITION_FIELDS:
+            raise ValueError(f"Invalid condition: unsupported field {field!r}")
+        if op not in _ALLOWED_CONDITION_OPS:
+            raise ValueError(
+                f"Invalid condition: unsupported op {op!r} for field {field!r}"
+            )
+        if field == "status":
+            if op not in _STATUS_CONDITION_OPS:
+                raise ValueError(
+                    f"Invalid condition: unsupported op {op!r} for field 'status'; "
+                    "status supports only 'equals' and 'not_equals'"
+                )
+            value = str(_rule_item_value(condition, "value") or "").strip().lower()
+            if value not in _STATUS_CONDITION_VALUES:
+                raise ValueError(
+                    f"Invalid condition: unsupported status value {value!r}; "
+                    "use 'pending' or 'posted'"
+                )
+        if field == "provider_category" and op not in _PROVIDER_CATEGORY_CONDITION_OPS:
+            raise ValueError(
+                f"Invalid condition: unsupported op {op!r} for field 'provider_category'; "
+                "provider_category accepts only contains, not_contains, equals, "
+                "not_equals, starts_with, ends_with and regex"
+            )
+        if field == "category_id":
+            if op not in _CATEGORY_CONDITION_OPS:
+                raise ValueError(
+                    f"Invalid condition: unsupported op {op!r} for field 'category_id'; "
+                    "category_id supports only 'equals' and 'not_equals'"
+                )
+            value = _rule_item_value(condition, "value")
+            canonical = canonical_uuid_str(value)
+            if canonical is None:
+                raise ValueError("Category not found")
+            category_id = uuid.UUID(canonical)
+            exists_result = await session.execute(
+                select(Category.id).where(
+                    Category.id == category_id,
+                    Category.workspace_id == workspace_id,
+                )
+            )
+            if exists_result.scalar_one_or_none() is None:
+                raise ValueError("Category not found")
+        elif field == "category_group_id":
+            if op not in _CATEGORY_CONDITION_OPS:
+                raise ValueError(
+                    f"Invalid condition: unsupported op {op!r} for field 'category_group_id'; "
+                    "category_group_id supports only 'equals' and 'not_equals'"
+                )
+            value = _rule_item_value(condition, "value")
+            canonical = canonical_uuid_str(value)
+            if canonical is None:
+                raise ValueError("Category group not found")
+            group_id = uuid.UUID(canonical)
+            exists_result = await session.execute(
+                select(CategoryGroup.id).where(
+                    CategoryGroup.id == group_id,
+                    CategoryGroup.workspace_id == workspace_id,
+                )
+            )
+            if exists_result.scalar_one_or_none() is None:
+                raise ValueError("Category group not found")
         if op == "regex":
             compile_rule_regex(str(_rule_item_value(condition, "value") or ""))
 
@@ -87,7 +192,7 @@ async def _validate_rule_definition(
         op = _rule_item_value(action, "op")
         value = _rule_item_value(action, "value")
         if op not in _ALLOWED_ACTION_OPS:
-            raise ValueError("Invalid rule action")
+            raise ValueError(f"Invalid action: unsupported op {op!r}")
         if op == "set_category":
             try:
                 category_id = uuid.UUID(str(value))
@@ -119,6 +224,64 @@ async def _validate_rule_definition(
                 raise ValueError("Description cannot be blank")
             if len(value.strip()) > 500:
                 raise ValueError("Description cannot exceed 500 characters")
+        elif op == "add_to_group":
+            share = RuleGroupShare.model_validate(value)
+            # A preview or a restore has no owner, so only the shape is checked.
+            if user_id is not None:
+                await _group_splits(session, workspace_id, user_id, share)
+        elif op == "link_to_asset":
+            if sum(_rule_item_value(a, "op") == op for a in actions) > 1:
+                raise ValueError("A rule can link to a holding only once")
+            link = RuleAssetLink.model_validate(value)
+            if user_id is not None:
+                await _check_asset_link(session, workspace_id, link)
+
+
+async def _check_asset_link(
+    session: AsyncSession, workspace_id: uuid.UUID, link: RuleAssetLink
+) -> None:
+    """A `link_to_asset` action needs the assets module and a holding of the
+    workspace."""
+    workspace = await session.get(Workspace, workspace_id)
+    if workspace is None or ModuleId.ASSETS.value not in resolve_modules(workspace):
+        raise ValueError("Assets are not enabled in this workspace")
+    exists = await session.scalar(
+        select(Asset.id).where(Asset.id == link.asset_id, Asset.workspace_id == workspace_id)
+    )
+    if exists is None:
+        raise ValueError("Asset not found")
+
+
+async def _group_splits(
+    session: AsyncSession, workspace_id: uuid.UUID, user_id: uuid.UUID, share: RuleGroupShare,
+) -> TransactionSplitsInput:
+    """The splits an `add_to_group` action writes, checked as the bulk "Add to
+    group" checks them; an archived group is refused too, and so is a
+    workspace without the Split Groups module, which the bulk route requires."""
+    workspace = await session.get(Workspace, workspace_id)
+    if workspace is None or ModuleId.SPLIT_GROUPS.value not in resolve_modules(workspace):
+        raise ValueError("Split groups are not enabled in this workspace")
+    linked = select(GroupMember.group_id).where(GroupMember.linked_user_id == user_id)
+    member_ids = list((await session.scalars(
+        select(GroupMember.id).join(Group, Group.id == GroupMember.group_id).where(
+            Group.id == share.group_id,
+            Group.workspace_id == workspace_id,
+            Group.is_archived.is_(False),
+            or_(Group.user_id == user_id, Group.id.in_(linked)),
+        )
+    )).all())
+    if not member_ids:
+        raise ValueError("Group not found")
+    splits = share.member_splits or [TransactionSplitInput(group_member_id=m) for m in member_ids]
+    if any(s.group_member_id not in member_ids for s in splits):
+        raise ValueError("One or more split members not found")
+    if len({s.group_member_id for s in splits}) != len(splits):
+        raise ValueError("Each member can appear at most once per transaction")
+    if share.share_type == "percent" and any(s.share_pct is None for s in splits):
+        raise ValueError("share_pct is required for share_type='percent'")
+    if share.share_type == "percent" and sum(s.share_pct or 0 for s in splits) != 100:
+        raise ValueError("Split percentages must sum to 100")
+    return TransactionSplitsInput(share_type=share.share_type, splits=splits)
 
 
 # ─── Universal rules (work for any language/country) ───
@@ -160,392 +323,7 @@ UNIVERSAL_RULES = [
     ], "actions": [{"op": "set_category", "value": "investments"}], "priority": 20},
 ]
 
-# ─── Country-specific rule packs (optional, not auto-applied) ───
-RULE_PACKS: dict[str, dict[str, Any]] = {
-    "BR": {
-        "name": "Brazil",
-        "flag": "\U0001F1E7\U0001F1F7",
-        "rules": [
-            {"name": "99 (Ride-hailing)", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "starts_with", "value": "99"},
-                {"field": "description", "op": "starts_with", "value": "99POP"},
-            ], "actions": [{"op": "set_category", "value": "transport"}], "priority": 10},
-
-            {"name": "iFood / Rappi", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "starts_with", "value": "IFOOD"},
-                {"field": "description", "op": "starts_with", "value": "RAPPI"},
-            ], "actions": [{"op": "set_category", "value": "food"}], "priority": 10},
-
-            {"name": "Mercado Livre", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "starts_with", "value": "MERCADOLIVRE"},
-                {"field": "description", "op": "starts_with", "value": "MERCADO LIVRE"},
-            ], "actions": [{"op": "set_category", "value": "shopping"}], "priority": 10},
-
-            {"name": "Pix Recebido", "conditions_op": "and", "conditions": [
-                {"field": "description", "op": "regex", "value": "PIX.*RECEBIDO"},
-            ], "actions": [{"op": "set_category", "value": "transfers"}], "priority": 50},
-
-            {"name": "Transferência", "conditions_op": "and", "conditions": [
-                {"field": "description", "op": "contains", "value": "TRANSFERENCIA"},
-            ], "actions": [{"op": "set_category", "value": "transfers"}], "priority": 90},
-
-            {"name": "Shopee / Magazine Luiza", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "starts_with", "value": "SHOPEE"},
-                {"field": "description", "op": "starts_with", "value": "MAGALU"},
-                {"field": "description", "op": "starts_with", "value": "MAGAZINE LUIZA"},
-            ], "actions": [{"op": "set_category", "value": "shopping"}], "priority": 10},
-
-            {"name": "Drogaria / Farmácia", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "contains", "value": "DROGARIA"},
-                {"field": "description", "op": "contains", "value": "FARMACIA"},
-                {"field": "description", "op": "contains", "value": "DROGA RAIA"},
-                {"field": "description", "op": "contains", "value": "DROGASIL"},
-            ], "actions": [{"op": "set_category", "value": "health"}], "priority": 10},
-
-            {"name": "Uber Eats", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "starts_with", "value": "UBER EATS"},
-                {"field": "description", "op": "starts_with", "value": "UBEREATS"},
-            ], "actions": [{"op": "set_category", "value": "food"}], "priority": 5},
-
-            {"name": "Claro / Vivo / Tim", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "starts_with", "value": "CLARO"},
-                {"field": "description", "op": "starts_with", "value": "VIVO"},
-                {"field": "description", "op": "starts_with", "value": "TIM"},
-            ], "actions": [{"op": "set_category", "value": "subscriptions"}], "priority": 10},
-
-            {"name": "Posto / Shell (Combustível)", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "contains", "value": "POSTO"},
-                {"field": "description", "op": "starts_with", "value": "SHELL"},
-                {"field": "description", "op": "contains", "value": "COMBUSTIVEL"},
-            ], "actions": [{"op": "set_category", "value": "transport"}], "priority": 10},
-
-            {"name": "Supermercado / Carrefour / Assaí", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "contains", "value": "SUPERMERCADO"},
-                {"field": "description", "op": "starts_with", "value": "CARREFOUR"},
-                {"field": "description", "op": "starts_with", "value": "ASSAI"},
-            ], "actions": [{"op": "set_category", "value": "groceries"}], "priority": 10},
-
-            {"name": "Smart Fit / Academia", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "starts_with", "value": "SMART FIT"},
-                {"field": "description", "op": "contains", "value": "ACADEMIA"},
-            ], "actions": [{"op": "set_category", "value": "health"}], "priority": 10},
-
-            {"name": "Aluguel", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "contains", "value": "ALUGUEL"},
-            ], "actions": [{"op": "set_category", "value": "housing"}], "priority": 10},
-
-            {"name": "Salário / Folha", "conditions_op": "and", "conditions": [
-                {"field": "description", "op": "regex", "value": "SALARIO|FOLHA|PGTO.*SALARIO"},
-            ], "actions": [{"op": "set_category", "value": "salary"}], "priority": 10},
-
-            {"name": "Dízimo / Doação", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "contains", "value": "DIZIMO"},
-                {"field": "description", "op": "contains", "value": "DOACAO"},
-                {"field": "description", "op": "contains", "value": "CARIDADE"},
-            ], "actions": [{"op": "set_category", "value": "donations"}], "priority": 10},
-
-            {"name": "Pix Enviado", "conditions_op": "and", "conditions": [
-                {"field": "description", "op": "regex", "value": "PIX.*ENVIADO|PIX.*TRANSF"},
-            ], "actions": [{"op": "set_category", "value": "transfers"}], "priority": 50},
-
-            {"name": "Estacionamento / Pedágio", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "contains", "value": "ESTACIONAMENTO"},
-                {"field": "description", "op": "contains", "value": "PEDAGIO"},
-                {"field": "description", "op": "contains", "value": "SEM PARAR"},
-            ], "actions": [{"op": "set_category", "value": "transport"}], "priority": 10},
-
-            {"name": "Barbearia / Salão", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "contains", "value": "BARBEARIA"},
-                {"field": "description", "op": "contains", "value": "SALAO"},
-                {"field": "description", "op": "contains", "value": "CABELEIREIRO"},
-            ], "actions": [{"op": "set_category", "value": "personal_care"}], "priority": 10},
-
-            {"name": "IPTU / IPVA / Imposto", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "contains", "value": "IPTU"},
-                {"field": "description", "op": "contains", "value": "IPVA"},
-                {"field": "description", "op": "contains", "value": "IMPOSTO"},
-                {"field": "description", "op": "contains", "value": "DARF"},
-            ], "actions": [{"op": "set_category", "value": "taxes"}], "priority": 10},
-
-            {"name": "Condomínio", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "contains", "value": "CONDOMINIO"},
-            ], "actions": [{"op": "set_category", "value": "housing"}], "priority": 10},
-
-            {"name": "Curso / Escola / Faculdade", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "contains", "value": "ESCOLA"},
-                {"field": "description", "op": "contains", "value": "FACULDADE"},
-                {"field": "description", "op": "contains", "value": "UNIVERSIDADE"},
-                {"field": "description", "op": "contains", "value": "UDEMY"},
-                {"field": "description", "op": "contains", "value": "ALURA"},
-            ], "actions": [{"op": "set_category", "value": "education"}], "priority": 10},
-        ],
-    },
-    "US": {
-        "name": "United States",
-        "flag": "\U0001F1FA\U0001F1F8",
-        "rules": [
-            {"name": "Lyft", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "starts_with", "value": "LYFT"},
-            ], "actions": [{"op": "set_category", "value": "transport"}], "priority": 10},
-
-            {"name": "DoorDash / Grubhub", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "starts_with", "value": "DOORDASH"},
-                {"field": "description", "op": "starts_with", "value": "GRUBHUB"},
-            ], "actions": [{"op": "set_category", "value": "food"}], "priority": 10},
-
-            {"name": "Walmart / Target / Costco", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "starts_with", "value": "WALMART"},
-                {"field": "description", "op": "starts_with", "value": "TARGET"},
-                {"field": "description", "op": "starts_with", "value": "COSTCO"},
-            ], "actions": [{"op": "set_category", "value": "groceries"}], "priority": 10},
-
-            {"name": "Venmo / Zelle / CashApp", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "contains", "value": "VENMO"},
-                {"field": "description", "op": "contains", "value": "ZELLE"},
-                {"field": "description", "op": "contains", "value": "CASH APP"},
-            ], "actions": [{"op": "set_category", "value": "transfers"}], "priority": 50},
-
-            {"name": "Starbucks / Dunkin", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "starts_with", "value": "STARBUCKS"},
-                {"field": "description", "op": "starts_with", "value": "DUNKIN"},
-            ], "actions": [{"op": "set_category", "value": "food"}], "priority": 10},
-
-            {"name": "Chevron / Shell / Exxon (Fuel)", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "starts_with", "value": "CHEVRON"},
-                {"field": "description", "op": "starts_with", "value": "SHELL"},
-                {"field": "description", "op": "starts_with", "value": "EXXON"},
-            ], "actions": [{"op": "set_category", "value": "transport"}], "priority": 10},
-
-            {"name": "Whole Foods / Trader Joe's / Kroger", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "starts_with", "value": "WHOLE FOODS"},
-                {"field": "description", "op": "starts_with", "value": "TRADER JOE"},
-                {"field": "description", "op": "starts_with", "value": "KROGER"},
-            ], "actions": [{"op": "set_category", "value": "groceries"}], "priority": 10},
-
-            {"name": "CVS / Walgreens", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "starts_with", "value": "CVS"},
-                {"field": "description", "op": "starts_with", "value": "WALGREENS"},
-            ], "actions": [{"op": "set_category", "value": "health"}], "priority": 10},
-
-            {"name": "T-Mobile / AT&T / Verizon", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "starts_with", "value": "T-MOBILE"},
-                {"field": "description", "op": "starts_with", "value": "ATT"},
-                {"field": "description", "op": "starts_with", "value": "AT&T"},
-                {"field": "description", "op": "starts_with", "value": "VERIZON"},
-            ], "actions": [{"op": "set_category", "value": "subscriptions"}], "priority": 10},
-
-            {"name": "Comcast / Xfinity", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "starts_with", "value": "COMCAST"},
-                {"field": "description", "op": "starts_with", "value": "XFINITY"},
-            ], "actions": [{"op": "set_category", "value": "subscriptions"}], "priority": 10},
-
-            {"name": "Home Depot / Lowe's", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "starts_with", "value": "HOME DEPOT"},
-                {"field": "description", "op": "starts_with", "value": "LOWES"},
-                {"field": "description", "op": "starts_with", "value": "LOWE'S"},
-            ], "actions": [{"op": "set_category", "value": "housing"}], "priority": 10},
-
-            {"name": "Planet Fitness / YMCA", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "starts_with", "value": "PLANET FITNESS"},
-                {"field": "description", "op": "starts_with", "value": "YMCA"},
-            ], "actions": [{"op": "set_category", "value": "health"}], "priority": 10},
-
-            {"name": "Chipotle / McDonald's / Subway", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "starts_with", "value": "CHIPOTLE"},
-                {"field": "description", "op": "starts_with", "value": "MCDONALD"},
-                {"field": "description", "op": "starts_with", "value": "SUBWAY"},
-            ], "actions": [{"op": "set_category", "value": "food"}], "priority": 10},
-
-            {"name": "Paycheck / Direct Deposit", "conditions_op": "and", "conditions": [
-                {"field": "description", "op": "regex", "value": "PAYROLL|DIRECT DEP|ADP|GUSTO"},
-            ], "actions": [{"op": "set_category", "value": "salary"}], "priority": 10},
-
-            {"name": "Donations / Charity", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "contains", "value": "DONATION"},
-                {"field": "description", "op": "contains", "value": "CHARITY"},
-                {"field": "description", "op": "contains", "value": "TITHE"},
-                {"field": "description", "op": "contains", "value": "RED CROSS"},
-            ], "actions": [{"op": "set_category", "value": "donations"}], "priority": 10},
-
-            {"name": "Taxes / IRS", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "contains", "value": "IRS"},
-                {"field": "description", "op": "contains", "value": "TAX PAYMENT"},
-                {"field": "description", "op": "contains", "value": "PROPERTY TAX"},
-            ], "actions": [{"op": "set_category", "value": "taxes"}], "priority": 10},
-
-            {"name": "Rent / Mortgage", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "contains", "value": "RENT PAYMENT"},
-                {"field": "description", "op": "contains", "value": "MORTGAGE"},
-            ], "actions": [{"op": "set_category", "value": "housing"}], "priority": 10},
-        ],
-    },
-    "EU": {
-        "name": "Europe",
-        "flag": "\U0001F1EA\U0001F1FA",
-        "rules": [
-            {"name": "Bolt / FreeNow", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "starts_with", "value": "BOLT"},
-                {"field": "description", "op": "starts_with", "value": "FREENOW"},
-            ], "actions": [{"op": "set_category", "value": "transport"}], "priority": 10},
-
-            {"name": "Deliveroo / Just Eat / Glovo", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "starts_with", "value": "DELIVEROO"},
-                {"field": "description", "op": "starts_with", "value": "JUST EAT"},
-                {"field": "description", "op": "starts_with", "value": "GLOVO"},
-            ], "actions": [{"op": "set_category", "value": "food"}], "priority": 10},
-
-            {"name": "Lidl / Aldi / Carrefour", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "starts_with", "value": "LIDL"},
-                {"field": "description", "op": "starts_with", "value": "ALDI"},
-                {"field": "description", "op": "starts_with", "value": "CARREFOUR"},
-            ], "actions": [{"op": "set_category", "value": "groceries"}], "priority": 10},
-
-            {"name": "SEPA Transfer", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "contains", "value": "SEPA"},
-                {"field": "description", "op": "contains", "value": "WIRE TRANSFER"},
-            ], "actions": [{"op": "set_category", "value": "transfers"}], "priority": 50},
-
-            {"name": "Wolt", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "starts_with", "value": "WOLT"},
-            ], "actions": [{"op": "set_category", "value": "food"}], "priority": 10},
-
-            {"name": "Flixbus / BlaBlaCar", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "starts_with", "value": "FLIXBUS"},
-                {"field": "description", "op": "starts_with", "value": "BLABLACAR"},
-            ], "actions": [{"op": "set_category", "value": "transport"}], "priority": 10},
-
-            {"name": "Rossmann / DM", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "starts_with", "value": "ROSSMANN"},
-                {"field": "description", "op": "starts_with", "value": "DM "},
-            ], "actions": [{"op": "set_category", "value": "health"}], "priority": 10},
-
-            {"name": "IKEA", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "starts_with", "value": "IKEA"},
-            ], "actions": [{"op": "set_category", "value": "housing"}], "priority": 10},
-
-            {"name": "Deutsche Bahn / SNCF / Renfe", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "starts_with", "value": "DEUTSCHE BAHN"},
-                {"field": "description", "op": "starts_with", "value": "DB "},
-                {"field": "description", "op": "starts_with", "value": "SNCF"},
-                {"field": "description", "op": "starts_with", "value": "RENFE"},
-            ], "actions": [{"op": "set_category", "value": "transport"}], "priority": 10},
-
-            {"name": "Albert Heijn / Rewe / Mercadona / Edeka", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "starts_with", "value": "ALBERT HEIJN"},
-                {"field": "description", "op": "starts_with", "value": "REWE"},
-                {"field": "description", "op": "starts_with", "value": "MERCADONA"},
-                {"field": "description", "op": "starts_with", "value": "EDEKA"},
-            ], "actions": [{"op": "set_category", "value": "groceries"}], "priority": 10},
-
-            {"name": "Miete / Loyer (Rent)", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "contains", "value": "MIETE"},
-                {"field": "description", "op": "contains", "value": "LOYER"},
-            ], "actions": [{"op": "set_category", "value": "housing"}], "priority": 10},
-
-            {"name": "Gehalt / Salaire (Salary)", "conditions_op": "and", "conditions": [
-                {"field": "description", "op": "regex", "value": "GEHALT|SALAIRE|LOHN|SALARY|STIPENDIO"},
-            ], "actions": [{"op": "set_category", "value": "salary"}], "priority": 10},
-
-            {"name": "Spende / Don (Donation)", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "contains", "value": "SPENDE"},
-                {"field": "description", "op": "contains", "value": "DONATION"},
-                {"field": "description", "op": "contains", "value": "DON "},
-            ], "actions": [{"op": "set_category", "value": "donations"}], "priority": 10},
-
-            {"name": "Steuer / Impôt (Tax)", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "contains", "value": "STEUER"},
-                {"field": "description", "op": "contains", "value": "IMPOT"},
-                {"field": "description", "op": "contains", "value": "FINANZAMT"},
-            ], "actions": [{"op": "set_category", "value": "taxes"}], "priority": 10},
-        ],
-    },
-    "GB": {
-        "name": "United Kingdom",
-        "flag": "\U0001F1EC\U0001F1E7",
-        "rules": [
-            {"name": "Tesco / Sainsbury's / Asda", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "starts_with", "value": "TESCO"},
-                {"field": "description", "op": "starts_with", "value": "SAINSBURY"},
-                {"field": "description", "op": "starts_with", "value": "ASDA"},
-            ], "actions": [{"op": "set_category", "value": "groceries"}], "priority": 10},
-
-            {"name": "Deliveroo / Just Eat", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "starts_with", "value": "DELIVEROO"},
-                {"field": "description", "op": "starts_with", "value": "JUST EAT"},
-            ], "actions": [{"op": "set_category", "value": "food"}], "priority": 10},
-
-            {"name": "TfL / Trainline", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "starts_with", "value": "TFL"},
-                {"field": "description", "op": "starts_with", "value": "TRAINLINE"},
-            ], "actions": [{"op": "set_category", "value": "transport"}], "priority": 10},
-
-            {"name": "Greggs / Costa / Pret", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "starts_with", "value": "GREGGS"},
-                {"field": "description", "op": "starts_with", "value": "COSTA"},
-                {"field": "description", "op": "starts_with", "value": "PRET"},
-            ], "actions": [{"op": "set_category", "value": "food"}], "priority": 10},
-
-            {"name": "Shell / BP / Esso (Fuel)", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "starts_with", "value": "SHELL"},
-                {"field": "description", "op": "starts_with", "value": "BP "},
-                {"field": "description", "op": "starts_with", "value": "ESSO"},
-            ], "actions": [{"op": "set_category", "value": "transport"}], "priority": 10},
-
-            {"name": "Boots / Superdrug", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "starts_with", "value": "BOOTS"},
-                {"field": "description", "op": "starts_with", "value": "SUPERDRUG"},
-            ], "actions": [{"op": "set_category", "value": "health"}], "priority": 10},
-
-            {"name": "Sky / BT / Virgin Media", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "starts_with", "value": "SKY"},
-                {"field": "description", "op": "starts_with", "value": "BT "},
-                {"field": "description", "op": "starts_with", "value": "VIRGIN MEDIA"},
-            ], "actions": [{"op": "set_category", "value": "subscriptions"}], "priority": 10},
-
-            {"name": "Argos", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "starts_with", "value": "ARGOS"},
-            ], "actions": [{"op": "set_category", "value": "groceries"}], "priority": 10},
-
-            {"name": "M&S", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "starts_with", "value": "M&S"},
-                {"field": "description", "op": "starts_with", "value": "MARKS"},
-            ], "actions": [{"op": "set_category", "value": "groceries"}], "priority": 10},
-
-            {"name": "Aldi / Lidl / Morrisons / Waitrose", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "starts_with", "value": "ALDI"},
-                {"field": "description", "op": "starts_with", "value": "LIDL"},
-                {"field": "description", "op": "starts_with", "value": "MORRISONS"},
-                {"field": "description", "op": "starts_with", "value": "WAITROSE"},
-            ], "actions": [{"op": "set_category", "value": "groceries"}], "priority": 10},
-
-            {"name": "HMRC / Council Tax", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "contains", "value": "COUNCIL TAX"},
-                {"field": "description", "op": "contains", "value": "HMRC"},
-            ], "actions": [{"op": "set_category", "value": "taxes"}], "priority": 10},
-
-            {"name": "NHS / Bupa", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "starts_with", "value": "NHS"},
-                {"field": "description", "op": "starts_with", "value": "BUPA"},
-            ], "actions": [{"op": "set_category", "value": "health"}], "priority": 10},
-
-            {"name": "Salary / Wages", "conditions_op": "and", "conditions": [
-                {"field": "description", "op": "regex", "value": "SALARY|WAGES|PAYROLL"},
-            ], "actions": [{"op": "set_category", "value": "salary"}], "priority": 10},
-
-            {"name": "Charity / Donation", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "contains", "value": "CHARITY"},
-                {"field": "description", "op": "contains", "value": "DONATION"},
-                {"field": "description", "op": "contains", "value": "JUST GIVING"},
-            ], "actions": [{"op": "set_category", "value": "donations"}], "priority": 10},
-
-            {"name": "Rent / Mortgage", "conditions_op": "or", "conditions": [
-                {"field": "description", "op": "contains", "value": "RENT"},
-                {"field": "description", "op": "contains", "value": "MORTGAGE"},
-                {"field": "description", "op": "contains", "value": "OPENRENT"},
-            ], "actions": [{"op": "set_category", "value": "housing"}], "priority": 10},
-        ],
-    },
-}
+# ─── Country-specific rule packs: see app.services.rule_packs ───
 
 # Map currency code -> default rule pack country
 CURRENCY_TO_PACK = {
@@ -556,27 +334,35 @@ CURRENCY_TO_PACK = {
 }
 
 
-def _resolve_categories_by_internal_key(
-    categories_by_name: dict[str, str],
+def resolve_default_category_keys(
+    categories_by_name: Mapping[str, str],
+    *,
+    categories_by_source_key: Optional[Mapping[str, str]] = None,
 ) -> dict[str, str]:
     """Map default-category internal keys (e.g. 'transport') to the user's actual
-    category UUID by matching against any language variant of the default name.
+    category UUID.
 
-    Rule templates reference categories by their internal key, but the user's
-    categories are stored under a localized name. If we resolve the key using
-    only the language passed in, an "en"-named category ("Transport") won't
-    match a "pt-BR" lookup ("Transporte"), so every rule gets silently
-    dropped. Walking all language variants makes pack install work no matter
-    which language the user's categories were created in.
+    Prefers canonical `source_key` matches (so renamed default categories keep
+    their identity across rule-pack and plugin installs, issue #466), then
+    falls back to matching any language variant or alias of the default name
+    for legacy rows without `source_key`. Rows already identified by
+    `categories_by_source_key` are never matched under another default key by
+    display name; callers should also build `categories_by_name` from unkeyed
+    rows (`source_key is None`) only.
     """
     key_to_id: dict[str, str] = {}
-    non_name_fields = {"icon", "color", "treat_as_transfer"}
-    for internal_key, data in DEFAULT_CATEGORIES_I18N.items():
-        for field, value in data.items():
-            if field in non_name_fields:
-                continue
+    keyed_ids = (
+        set(categories_by_source_key.values())
+        if categories_by_source_key
+        else set()
+    )
+    for internal_key, data in DEFAULT_CATEGORIES.items():
+        if categories_by_source_key and internal_key in categories_by_source_key:
+            key_to_id[internal_key] = categories_by_source_key[internal_key]
+            continue
+        for value in (*data["names"].values(), *data.get("aliases", ())):
             cat_id = categories_by_name.get(value)
-            if cat_id:
+            if cat_id and cat_id not in keyed_ids:
                 key_to_id[internal_key] = cat_id
                 break
     return key_to_id
@@ -616,25 +402,20 @@ def _build_rules_from_templates(
     return resolved, unresolved
 
 
-async def _get_existing_rule_names(session: AsyncSession, user_id: uuid.UUID) -> set[str]:
-    """Get the set of existing rule names for a user."""
-    result = await session.execute(
-        select(Rule.name).where(Rule.user_id == user_id)
-    )
-    return {row[0] for row in result.all()}
-
-
 async def create_default_rules(
     session: AsyncSession,
     user_id: uuid.UUID,
     lang: str = "pt-BR",
     workspace_id: Optional[uuid.UUID] = None,
+    *,
+    commit: bool = True,
 ) -> list[Rule]:
     """Create universal default categorization rules for a new user.
 
     `lang` is accepted for backwards compatibility but no longer affects
     category resolution — categories are matched by internal key across all
-    language variants.
+    language variants. ``commit=False`` leaves the rules in the caller's
+    transaction, flushed.
     """
     # Scope category resolution to the target workspace so rules in a
     # newly-created workspace point at THAT workspace's categories
@@ -645,8 +426,15 @@ async def create_default_rules(
     else:
         cat_query = cat_query.where(Category.user_id == user_id)
     result = await session.execute(cat_query)
-    categories = {cat.name: str(cat.id) for cat in result.scalars().all()}
-    key_to_id = _resolve_categories_by_internal_key(categories)
+    cat_rows = list(result.scalars().all())
+    categories = {cat.name: str(cat.id) for cat in cat_rows if cat.source_key is None}
+    by_source_key = default_category_source_keys(
+        (cat.id, cat.source, cat.source_key, cat.is_system, cat.is_hidden)
+        for cat in cat_rows
+    )
+    key_to_id = resolve_default_category_keys(
+        categories, categories_by_source_key=by_source_key
+    )
 
     resolved, _unresolved = _build_rules_from_templates(UNIVERSAL_RULES, key_to_id)
 
@@ -665,37 +453,14 @@ async def create_default_rules(
         session.add(rule)
         rules.append(rule)
 
-    await session.commit()
+    if commit:
+        await session.commit()
+    else:
+        await session.flush()
     return rules
 
 
-class RulePackInstallResult:
-    """Outcome of installing a country-specific rule pack."""
-
-    __slots__ = ("rules", "unresolved", "categories_created")
-
-    def __init__(
-        self,
-        rules: list[Rule],
-        unresolved: int,
-        categories_created: int = 0,
-    ) -> None:
-        self.rules = rules
-        self.unresolved = unresolved
-        self.categories_created = categories_created
-
-
-def _required_internal_keys(pack: dict) -> set[str]:
-    """Return the set of category internal keys referenced by a pack's rules."""
-    keys: set[str] = set()
-    for rule in pack["rules"]:
-        for action in rule["actions"]:
-            if action["op"] == "set_category":
-                keys.add(action["value"])
-    return keys
-
-
-async def _ensure_categories_for_keys(
+async def ensure_default_categories(
     session: AsyncSession,
     workspace_id: Optional[uuid.UUID],
     user_id: uuid.UUID,
@@ -707,18 +472,9 @@ async def _ensure_categories_for_keys(
     Idempotent — categories are matched across language variants, so a
     user with English defaults won't get Portuguese duplicates if `lang`
     happens to be pt-BR. Returns the count of newly-created categories.
+    Flushes but doesn't commit: it runs inside the caller's transaction.
     """
     from app.models.category_group import CategoryGroup
-    from app.services.category_group_service import (
-        CATEGORY_TO_GROUP,
-        DEFAULT_GROUPS_I18N,
-    )
-    from app.services.category_service import DEFAULT_CATEGORIES_I18N
-
-    non_name_fields = {"icon", "color", "treat_as_transfer", "position"}
-
-    def variants(data: dict) -> set[str]:
-        return {v for k, v in data.items() if k not in non_name_fields}
 
     existing_cats = list(
         (
@@ -731,13 +487,17 @@ async def _ensure_categories_for_keys(
             )
         ).scalars().all()
     )
-    existing_cat_names = {c.name for c in existing_cats}
+    existing_cat_names = {c.name for c in existing_cats if c.source_key is None}
+    existing_cat_keys = default_category_source_keys(
+        (c.id, c.source, c.source_key, c.is_system, c.is_hidden) for c in existing_cats
+    )
 
     missing_keys = [
         key
         for key in internal_keys
-        if (data := DEFAULT_CATEGORIES_I18N.get(key))
-        and not (variants(data) & existing_cat_names)
+        if (data := DEFAULT_CATEGORIES.get(key))
+        and key not in existing_cat_keys
+        and not (name_variants(data) & existing_cat_names)
     ]
     if not missing_keys:
         return 0
@@ -753,17 +513,31 @@ async def _ensure_categories_for_keys(
             )
         ).scalars().all()
     )
+    existing_groups_by_id = {g.id: g for g in existing_groups}
+    existing_group_keys = default_group_source_keys(
+        (g.id, g.source, g.source_key, g.is_system, g.is_hidden) for g in existing_groups
+    )
 
     needed_group_keys = {
         gk for gk in (CATEGORY_TO_GROUP.get(k) for k in missing_keys) if gk
     }
     groups_by_key: dict[str, CategoryGroup] = {}
     for gkey in needed_group_keys:
-        gdata = DEFAULT_GROUPS_I18N.get(gkey)
+        gdata = DEFAULT_GROUPS.get(gkey)
         if not gdata:
             continue
-        match = next(
-            (g for g in existing_groups if g.name in variants(gdata)), None
+        stamped_id = existing_group_keys.get(gkey)
+        match = (
+            existing_groups_by_id.get(stamped_id)
+            if stamped_id is not None
+            else next(
+                (
+                    g
+                    for g in existing_groups
+                    if g.source_key is None and g.name in name_variants(gdata)
+                ),
+                None,
+            )
         )
         if match:
             groups_by_key[gkey] = match
@@ -771,123 +545,35 @@ async def _ensure_categories_for_keys(
         group = CategoryGroup(
             user_id=user_id,
             workspace_id=workspace_id,
-            name=gdata.get(lang, gdata["en"]),
+            name=localized_name(gdata, lang),
             icon=gdata["icon"],
             color=gdata["color"],
             position=gdata["position"],
             is_system=True,
+            source_key=gkey,
         )
         session.add(group)
         groups_by_key[gkey] = group
     await session.flush()
 
     for key in missing_keys:
-        data = DEFAULT_CATEGORIES_I18N[key]
+        data = DEFAULT_CATEGORIES[key]
         target_group = groups_by_key.get(CATEGORY_TO_GROUP.get(key))
         cat = Category(
             user_id=user_id,
             workspace_id=workspace_id,
-            name=data.get(lang, data["en"]),
+            name=localized_name(data, lang),
             icon=data["icon"],
             color=data["color"],
             is_system=True,
+            source_key=key,
             group_id=target_group.id if target_group else None,
             treat_as_transfer=data.get("treat_as_transfer", False),
+            is_income=CATEGORY_TO_GROUP.get(key) == "income",
         )
         session.add(cat)
-    await session.commit()
+    await session.flush()
     return len(missing_keys)
-
-
-async def install_rule_pack(
-    session: AsyncSession,
-    workspace_id_or_user_id: uuid.UUID,
-    user_id_or_pack_code: uuid.UUID | str,
-    pack_code: Optional[str] = None,
-    lang: str = "pt-BR",
-    create_missing_categories: bool = False,
-) -> RulePackInstallResult:
-    """Install a country-specific rule pack for a user. Skips rules whose name already exists.
-
-    When `create_missing_categories=True`, creates any default categories
-    referenced by the pack that the user is missing — so users in a
-    degenerate state (or who never had defaults seeded) can opt into
-    "install pack, fill in what's needed". `lang` controls the names of
-    any newly-created categories.
-    """
-    if pack_code is None:
-        workspace_id = None
-        user_id = workspace_id_or_user_id
-        pack_code = str(user_id_or_pack_code)
-    else:
-        workspace_id = workspace_id_or_user_id
-        # Narrowed by the branch: `pack_code` being set means the caller used
-        # the workspace-scoped signature, so this argument is the user id.
-        user_id = cast(uuid.UUID, user_id_or_pack_code)
-
-    pack = RULE_PACKS.get(pack_code)
-    if not pack:
-        return RulePackInstallResult([], 0)
-
-    categories_created = 0
-    if create_missing_categories:
-        categories_created = await _ensure_categories_for_keys(
-            session, workspace_id, user_id, _required_internal_keys(pack), lang
-        )
-
-    result = await session.execute(
-        select(Category).where(
-            Category.workspace_id == workspace_id
-            if workspace_id is not None
-            else Category.user_id == user_id
-        )
-    )
-    categories = {cat.name: str(cat.id) for cat in result.scalars().all()}
-    key_to_id = _resolve_categories_by_internal_key(categories)
-
-    resolved, unresolved = _build_rules_from_templates(pack["rules"], key_to_id)
-
-    existing_names = (
-        await _get_existing_rule_names_for_workspace(session, workspace_id)
-        if workspace_id is not None
-        else await _get_existing_rule_names(session, user_id)
-    )
-
-    rules: list[Rule] = []
-    for rule_data in resolved:
-        if rule_data["name"] in existing_names:
-            continue
-        rule = Rule(
-            user_id=user_id,
-            workspace_id=workspace_id,
-            name=rule_data["name"],
-            conditions_op=rule_data["conditions_op"],
-            conditions=rule_data["conditions"],
-            actions=rule_data["actions"],
-            priority=rule_data["priority"],
-            is_active=True,
-        )
-        session.add(rule)
-        rules.append(rule)
-
-    await session.commit()
-    return RulePackInstallResult(rules, unresolved, categories_created)
-
-
-async def get_installed_packs(
-    session: AsyncSession, workspace_id: uuid.UUID, user_id: Optional[uuid.UUID] = None
-) -> dict[str, bool]:
-    """Check which rule packs are fully installed for a user."""
-    existing_names = (
-        await _get_existing_rule_names_for_workspace(session, workspace_id)
-        if user_id is not None
-        else await _get_existing_rule_names(session, workspace_id)
-    )
-    result = {}
-    for code, pack in RULE_PACKS.items():
-        pack_names = {r["name"] for r in pack["rules"]}
-        result[code] = pack_names.issubset(existing_names)
-    return result
 
 
 async def get_rules(session: AsyncSession, workspace_id: uuid.UUID) -> list[Rule]:
@@ -899,20 +585,151 @@ async def get_rules(session: AsyncSession, workspace_id: uuid.UUID) -> list[Rule
     return list(result.scalars().all())
 
 
+async def list_provider_categories(
+    session: AsyncSession, workspace_id: uuid.UUID
+) -> list[str]:
+    """Distinct provider categories the workspace's transactions already carry.
+
+    The `provider_category` condition compares against the exact label the
+    provider sent (often an English name such as "Groceries"), so the rule
+    editor offers these values instead of letting people guess a translation
+    (#280). Values arrive in different cases across providers, so they are
+    ordered case-insensitively.
+
+    The JSON value is read as JSON, not as text, and turned into a suggestion
+    by `provider_category_text`, the same function behind
+    `Transaction.provider_category`: the editor offers exactly what a rule can
+    match, including a numeric code in its text form, and nothing the engine
+    treats as no label (#353).
+
+    There is deliberately no `DISTINCT`: `raw_data` is a `JSON` column, so the
+    bare value is typed `json`, and PostgreSQL has no equality operator for it
+    — `SELECT DISTINCT raw_data -> 'category'` fails at planning on every
+    PostgreSQL instance (#375). The set below de-duplicates instead, after the
+    values that are no label are dropped.
+    """
+    value = Transaction.raw_data["category"]
+    result = await session.execute(
+        select(value).where(
+            Transaction.workspace_id == workspace_id,
+            Transaction.raw_data.is_not(None),
+        )
+    )
+    return sorted(
+        {
+            text
+            for raw in result.scalars()
+            if (text := provider_category_text(raw)) is not None
+        },
+        key=str.casefold,
+    )
+
+
+def _normalize_category_condition_uuids(conditions: list[dict]) -> list[dict]:
+    """Canonicalize UUID strings on category/group conditions for consistent storage and lookup."""
+    normalized: list[dict] = []
+    for node in conditions or []:
+        nested = node.get("conditions") if isinstance(node, dict) else None
+        if isinstance(nested, list):
+            normalized.append({
+                **node,
+                "conditions": _normalize_category_condition_uuids(nested),
+            })
+            continue
+        if isinstance(node, dict) and node.get("field") in _CATEGORY_CONDITION_FIELDS:
+            canonical = canonical_uuid_str(node.get("value"))
+            if canonical is not None:
+                normalized.append({**node, "value": canonical})
+                continue
+        normalized.append(node)
+    return normalized
+
+
+def _export_conditions(
+    conditions: list,
+    category_names: dict[str, str],
+    group_names: dict[str, str],
+) -> list[dict]:
+    """Rewrite category/group condition UUIDs to names for portable export."""
+    exported: list[dict] = []
+    for node in conditions or []:
+        nested = node.get("conditions") if isinstance(node, dict) else None
+        if isinstance(nested, list):
+            exported.append({
+                **node,
+                "conditions": _export_conditions(nested, category_names, group_names),
+            })
+            continue
+        if isinstance(node, dict):
+            field_name = node.get("field")
+            canonical_val = canonical_uuid_str(node.get("value")) or str(node.get("value"))
+            if field_name == "category_id" and canonical_val in category_names:
+                exported.append({**node, "value": category_names[canonical_val]})
+                continue
+            if field_name == "category_group_id" and canonical_val in group_names:
+                exported.append({**node, "value": group_names[canonical_val]})
+                continue
+        exported.append(node)
+    return exported
+
+
+def _import_conditions(
+    conditions: list[dict],
+    categories_by_name: dict[str, str],
+    category_ids: set[str],
+    groups_by_name: dict[str, str],
+    group_ids: set[str],
+) -> tuple[list[dict], bool]:
+    """Resolve exported category/group names (or workspace UUIDs) back to IDs."""
+    resolved: list[dict] = []
+    for node in conditions or []:
+        nested = node.get("conditions") if isinstance(node, dict) else None
+        if isinstance(nested, list):
+            nested_resolved, missing = _import_conditions(
+                nested, categories_by_name, category_ids, groups_by_name, group_ids
+            )
+            if missing:
+                return [], True
+            resolved.append({**node, "conditions": nested_resolved})
+            continue
+        item = dict(node)
+        field_name = item.get("field")
+        raw_val = str(item.get("value"))
+        canonical_val = canonical_uuid_str(raw_val)
+        if field_name == "category_id":
+            cat_id = categories_by_name.get(raw_val) or (
+                canonical_val if canonical_val and canonical_val in category_ids else None
+            )
+            if not cat_id:
+                return [], True
+            item["value"] = cat_id
+        elif field_name == "category_group_id":
+            grp_id = groups_by_name.get(raw_val) or (
+                canonical_val if canonical_val and canonical_val in group_ids else None
+            )
+            if not grp_id:
+                return [], True
+            item["value"] = grp_id
+        resolved.append(item)
+    return resolved, False
 
 
 async def export_rules(session: AsyncSession, workspace_id: uuid.UUID) -> RuleExportPayload:
     """Return a portable JSON export of rules for a workspace.
 
-    Category actions are serialized by category name rather than UUID so the
-    file can be imported into another instance/workspace that has equivalent
-    category names but different database IDs.
+    Category actions and category/category-group conditions are serialized by
+    name rather than UUID so the file can be imported into another
+    instance/workspace that has equivalent names but different database IDs.
     """
     rules = await get_rules(session, workspace_id)
     category_result = await session.execute(
         select(Category).where(Category.workspace_id == workspace_id)
     )
     category_names = {str(cat.id): cat.name for cat in category_result.scalars().all()}
+    group_result = await session.execute(
+        select(CategoryGroup).where(CategoryGroup.workspace_id == workspace_id)
+    )
+    group_names = {str(grp.id): grp.name for grp in group_result.scalars().all()}
 
     exported_rules = []
     for rule in rules:
@@ -928,7 +745,7 @@ async def export_rules(session: AsyncSession, workspace_id: uuid.UUID) -> RuleEx
         exported_rules.append({
             "name": rule.name,
             "conditions_op": rule.conditions_op,
-            "conditions": rule.conditions or [],
+            "conditions": _export_conditions(rule.conditions or [], category_names, group_names),
             "actions": actions,
             "priority": rule.priority,
             "is_active": rule.is_active,
@@ -946,8 +763,8 @@ async def import_rules(
     """Import a portable rules payload into a workspace.
 
     Existing rules are only replaced when the caller explicitly passes
-    `overwrite=True`. Rules whose `set_category` target cannot be matched by
-    category name are skipped.
+    `overwrite=True`. Rules whose category or category-group references cannot
+    be matched are skipped.
     """
     existing = await get_rules(session, workspace_id)
     if existing and not overwrite:
@@ -956,7 +773,16 @@ async def import_rules(
     category_result = await session.execute(
         select(Category).where(Category.workspace_id == workspace_id)
     )
-    categories_by_name = {cat.name: str(cat.id) for cat in category_result.scalars().all()}
+    workspace_categories = list(category_result.scalars().all())
+    categories_by_name = {cat.name: str(cat.id) for cat in workspace_categories}
+    category_ids = {str(cat.id) for cat in workspace_categories}
+
+    group_result = await session.execute(
+        select(CategoryGroup).where(CategoryGroup.workspace_id == workspace_id)
+    )
+    workspace_groups = list(group_result.scalars().all())
+    groups_by_name = {grp.name: str(grp.id) for grp in workspace_groups}
+    group_ids = {str(grp.id) for grp in workspace_groups}
 
     imported = 0
     skipped = 0
@@ -968,6 +794,16 @@ async def import_rules(
             skipped += 1
             continue
         seen_names.add(incoming.name)
+        resolved_conditions, missing_condition_ref = _import_conditions(
+            [condition.model_dump() for condition in incoming.conditions],
+            categories_by_name,
+            category_ids,
+            groups_by_name,
+            group_ids,
+        )
+        if missing_condition_ref:
+            skipped += 1
+            continue
         resolved_actions = []
         missing_required_reference = False
         for action in incoming.actions:
@@ -983,11 +819,12 @@ async def import_rules(
             skipped += 1
             continue
         try:
-            await _validate_rule_definition(
+            await validate_rule_definition(
                 session,
                 workspace_id,
-                [condition.model_dump() for condition in incoming.conditions],
+                resolved_conditions,
                 resolved_actions,
+                user_id=user_id,
             )
         except ValueError:
             skipped += 1
@@ -997,7 +834,7 @@ async def import_rules(
             workspace_id=workspace_id,
             name=incoming.name,
             conditions_op=incoming.conditions_op,
-            conditions=[condition.model_dump() for condition in incoming.conditions],
+            conditions=resolved_conditions,
             actions=resolved_actions,
             priority=incoming.priority,
             is_active=incoming.is_active,
@@ -1029,18 +866,20 @@ async def create_rule(
     user_id: uuid.UUID,
     data: RuleCreate,
 ) -> Rule:
-    existing_names = await _get_existing_rule_names_for_workspace(session, workspace_id)
+    existing_names = await existing_rule_names(session, workspace_id)
     if data.name in existing_names:
         raise DuplicateRuleError(f"A rule named '{data.name}' already exists")
 
-    await _validate_rule_definition(session, workspace_id, data.conditions, data.actions)
+    await validate_rule_definition(
+        session, workspace_id, data.conditions, data.actions, user_id=user_id
+    )
 
     rule = Rule(
         user_id=user_id,
         workspace_id=workspace_id,
         name=data.name,
         conditions_op=data.conditions_op,
-        conditions=[c.model_dump() for c in data.conditions],
+        conditions=_normalize_category_condition_uuids([c.model_dump() for c in data.conditions]),
         actions=[a.model_dump() for a in data.actions],
         priority=data.priority,
         is_active=data.is_active,
@@ -1052,8 +891,13 @@ async def create_rule(
 
 
 async def update_rule(
-    session: AsyncSession, rule_id: uuid.UUID, workspace_id: uuid.UUID, data: RuleUpdate
+    session: AsyncSession, rule_id: uuid.UUID, workspace_id: uuid.UUID, data: RuleUpdate,
+    *,
+    editor_id: uuid.UUID | None = None,
 ) -> Optional[Rule]:
+    """Save changes to a rule. `editor_id` is whoever makes them: an "Add to
+    group" action they add or change must be one they could save themselves,
+    as well as one the rule's owner, who shares the rows, can run."""
     rule = await get_rule(session, rule_id, workspace_id)
     if not rule:
         return None
@@ -1064,21 +908,37 @@ async def update_rule(
     )
 
     if "name" in update_data and update_data["name"] != rule.name:
-        existing_names = await _get_existing_rule_names_for_workspace(session, workspace_id)
+        existing_names = await existing_rule_names(session, workspace_id)
         if update_data["name"] in existing_names:
             raise DuplicateRuleError(f"A rule named '{update_data['name']}' already exists")
 
     if data.conditions is not None:
-        update_data["conditions"] = [c.model_dump() for c in data.conditions]
+        update_data["conditions"] = _normalize_category_condition_uuids(
+            [c.model_dump() for c in data.conditions]
+        )
     if data.actions is not None:
         update_data["actions"] = [a.model_dump() for a in data.actions]
 
-    await _validate_rule_definition(
-        session,
-        workspace_id,
-        update_data.get("conditions", rule.conditions or []),
-        update_data.get("actions", rule.actions or []),
-    )
+    # Only what this edit puts to work is checked: a rule whose category or
+    # holding is gone can still be renamed or switched off.
+    if (
+        update_data.get("conditions", rule.conditions) != rule.conditions
+        or update_data.get("actions", rule.actions) != rule.actions
+        or (update_data.get("is_active") and not rule.is_active)
+    ):
+        await validate_rule_definition(
+            session,
+            workspace_id,
+            update_data.get("conditions", rule.conditions or []),
+            update_data.get("actions", rule.actions or []),
+            user_id=rule.user_id,
+        )
+    new_share = _group_action(update_data.get("actions"))
+    if editor_id is not None and editor_id != rule.user_id and new_share is not None:
+        old_share = _group_action(rule.actions)
+        if old_share is None or _rule_item_value(old_share, "value") != _rule_item_value(new_share, "value"):
+            share = RuleGroupShare.model_validate(_rule_item_value(new_share, "value"))
+            await _group_splits(session, workspace_id, editor_id, share)
 
     for key, value in update_data.items():
         setattr(rule, key, value)
@@ -1097,7 +957,7 @@ async def delete_rule(session: AsyncSession, rule_id: uuid.UUID, workspace_id: u
     return True
 
 
-async def _get_existing_rule_names_for_workspace(
+async def existing_rule_names(
     session: AsyncSession, workspace_id: uuid.UUID
 ) -> set[str]:
     """Get the set of existing rule names in a workspace."""
@@ -1110,7 +970,8 @@ async def _get_existing_rule_names_for_workspace(
 # Exactly the columns `_rule_preview` copies. Anything reading a column that is
 # not here off a transaction loaded with `load_only(*_PREVIEW_COLUMNS)` would
 # trigger a lazy refresh — which raises under async — so the two lists move
-# together.
+# together. `raw_data` joins this list only for conditions that read the
+# provider category, since the payload dwarfs the rest of the row.
 _PREVIEW_COLUMNS = (
     Transaction.user_id,
     Transaction.workspace_id,
@@ -1129,12 +990,16 @@ _PREVIEW_COLUMNS = (
     Transaction.payee_id,
     Transaction.notes,
     Transaction.is_ignored,
+    Transaction.hide_from_dashboard,
+    Transaction.has_category_lines,
+    Transaction.transfer_pair_id,
 )
 
 
-def _rule_preview(transaction: Transaction) -> Transaction:
+def _rule_preview(transaction: Transaction, *, include_raw_data: bool = True) -> Transaction:
     """Build a detached transaction-shaped object for side-effect-free rule evaluation."""
     return Transaction(
+        id=transaction.id,
         user_id=transaction.user_id,
         workspace_id=transaction.workspace_id,
         account_id=transaction.account_id,
@@ -1152,6 +1017,10 @@ def _rule_preview(transaction: Transaction) -> Transaction:
         payee_id=transaction.payee_id,
         notes=transaction.notes,
         is_ignored=transaction.is_ignored,
+        hide_from_dashboard=transaction.hide_from_dashboard,
+        has_category_lines=bool(transaction.has_category_lines),
+        transfer_pair_id=transaction.transfer_pair_id,
+        raw_data=transaction.raw_data if include_raw_data else None,
     )
 
 
@@ -1174,6 +1043,12 @@ async def preview_rules_for_transaction(
     user_id: uuid.UUID,
     transaction: Transaction,
     skip_category_rules: bool = False,
+    *,
+    skip_description: bool = False,
+    skip_payee: bool = False,
+    seed_category_id: uuid.UUID | None = None,
+    split_category_ids: Collection[uuid.UUID] | None = None,
+    workspace_rules: "WorkspaceRules | None" = None,
 ) -> Transaction:
     """Apply active rules to a detached preview and return it without persistence."""
     preview = _rule_preview(transaction)
@@ -1182,13 +1057,289 @@ async def preview_rules_for_transaction(
         user_id,
         preview,
         skip_category_rules=skip_category_rules,
+        skip_description=skip_description,
+        skip_payee=skip_payee,
+        seed_category_id=seed_category_id,
+        split_category_ids=split_category_ids,
+        workspace_rules=workspace_rules,
     )
     return preview
+
+
+def description_is_manual(transaction: Transaction) -> bool:
+    """Whether the row's description must survive a rule pass.
+
+    Read it before a sync merges the provider's text into the row: a user who
+    renamed a placeholder to exactly what the bank later sends would otherwise
+    look like provider text. A row with no provenance is kept as it is, the
+    same way the sync merge treats it.
+    """
+    return not transaction.description_is_rule_managed and (
+        transaction.original_description is None
+        or transaction.description != transaction.original_description
+    )
+
+
+async def read_description_is_manual(
+    session: AsyncSession, transaction: Transaction,
+) -> bool:
+    """Lock a settling row, re-read its description and say if it is the user's.
+
+    Call it before the sync merges the provider's text: a rename the user
+    saved after the sync loaded the row would otherwise look like provider
+    text, so the merge would write over it and a rule could rename it.
+    """
+    # Write the sync's own changes first, since a refresh would drop them.
+    await session.flush()
+    await session.refresh(
+        transaction,
+        ["description", "original_description", "description_is_rule_managed"],
+        with_for_update=True,
+    )
+    return description_is_manual(transaction)
+
+
+async def apply_rules_to_settled_transaction(
+    session: AsyncSession,
+    user_id: uuid.UUID,
+    transaction: Transaction,
+    *,
+    manual_description: bool,
+    synced_payee_id: uuid.UUID | None = None,
+) -> None:
+    """Run the rules again on a row whose pending entry just posted.
+
+    A pending entry often carries placeholder text and no counterparty, so
+    the rules that ran on it matched nothing; the posted entry brings the real
+    description and payee. What the row already holds wins: the rules fill an
+    empty category or payee, append their notes and may ignore the row, and
+    they replace the description only when the user did not write it
+    (`manual_description`, from `description_is_manual` before the merge).
+    The rules run with those fields pinned, so a later rule never acts on a
+    value the row will not keep. A row the user ignored is left alone.
+    `synced_payee_id` is a payee the sync itself linked to a row that had
+    none: the rules may replace it, and it stays when none does.
+    """
+    if transaction.is_ignored:
+        return
+    # Write the sync's own changes first, since a refresh would drop them,
+    # then read what the rules check under a row lock: a category, split,
+    # payee or note the user saved since the sync loaded the row is kept.
+    await session.flush()
+    await session.refresh(
+        transaction,
+        [
+            "notes",
+            "category_id",
+            "has_category_lines",
+            "payee_id",
+            "is_ignored",
+            "hide_from_dashboard",
+        ],
+        with_for_update=True,
+    )
+    if transaction.is_ignored:
+        return
+    preview = await preview_rules_for_transaction(
+        session,
+        user_id,
+        transaction,
+        skip_category_rules=transaction.has_category_lines,
+        skip_description=manual_description,
+        skip_payee=(
+            transaction.payee_id is not None
+            and transaction.payee_id != synced_payee_id
+        ),
+    )
+    transaction.category_id = preview.category_id
+    transaction.payee_id = preview.payee_id
+    transaction.description = preview.description
+    transaction.original_description = preview.original_description
+    transaction.description_is_rule_managed = preview.description_is_rule_managed
+    # The preview started from the row's notes, so its notes keep the user's.
+    transaction.notes = preview.notes
+    transaction.is_ignored = preview.is_ignored
+    transaction.hide_from_dashboard = preview.hide_from_dashboard
+    # It posted, so a rule may now add it to a group or link it to a
+    # holding: after the sync's transfer detection, with the rows that just
+    # arrived.
+    carry_deferred_actions(preview, transaction)
+    session.info.setdefault(_DEFERRED_SHARES, []).append(transaction)
+
+
+def carry_deferred_actions(source: Transaction, target: Transaction) -> None:
+    """Hand what a rules pass on `source` (a preview of `target`) kept for
+    after transfer detection, the group share and the holding links, to the
+    row that is written."""
+    setattr(target, "_sharing_rule", getattr(source, "_sharing_rule", None))
+    setattr(
+        target,
+        rule_asset_links.PENDING_LINKS,
+        getattr(source, rule_asset_links.PENDING_LINKS, None),
+    )
+
+
+def rule_payee_ids(rules: Iterable[Rule]) -> set[uuid.UUID]:
+    """Ids of the payees the rules' `set_payee` actions name."""
+    payee_ids: set[uuid.UUID] = set()
+    for rule in rules:
+        for action in rule.actions or []:
+            if _rule_item_value(action, "op") != "set_payee":
+                continue
+            try:
+                payee_ids.add(uuid.UUID(str(_rule_item_value(action, "value"))))
+            except ValueError:
+                continue
+    return payee_ids
+
+
+async def get_existing_rule_payee_ids(
+    session: AsyncSession, rules: Iterable[Rule],
+) -> set[uuid.UUID]:
+    """The payees the rules' `set_payee` actions name that still exist.
+
+    A rule keeps the payee id in a JSON action with no foreign key behind it,
+    so it can outlive the payee. Writing that id fails the flush and takes the
+    whole import or sync batch with it.
+    """
+    payee_ids = rule_payee_ids(rules)
+    if not payee_ids:
+        return set()
+    result = await session.execute(select(Payee.id).where(Payee.id.in_(payee_ids)))
+    return set(result.scalars().all())
+
+
+async def get_transfer_unsafe_category_ids(
+    session: AsyncSession,
+    workspace_id: uuid.UUID | None,
+    transactions: Iterable[Transaction],
+) -> set[uuid.UUID]:
+    """Ignored categories a rule must not put a transfer leg in.
+
+    An ignored category drops the row from its account's balance, so filing
+    only one leg there unbalances the transfer. Empty when none of
+    `transactions` is a transfer leg, which spares the query on the common path.
+    """
+    if workspace_id is None or not any(
+        tx.transfer_pair_id is not None for tx in transactions
+    ):
+        return set()
+    result = await session.execute(
+        select(Category.id).where(
+            Category.workspace_id == workspace_id, Category.is_ignored.is_(True)
+        )
+    )
+    return set(result.scalars().all())
+
+
+def _conditions_use_fields(conditions: list, fields: set[str]) -> bool:
+    return any(
+        _rule_item_value(leaf, "field") in fields
+        for leaf in _flatten_conditions(conditions or [])
+    )
+
+
+def _rules_use_condition_fields(rules: Iterable[Rule], fields: set[str]) -> bool:
+    return any(_conditions_use_fields(rule.conditions or [], fields) for rule in rules)
+
+
+async def _get_category_group_map(
+    session: AsyncSession,
+    workspace_id: uuid.UUID | None,
+    *,
+    needed: bool,
+) -> dict[uuid.UUID, uuid.UUID | None]:
+    """Preload `category_id -> group_id` once so `category_group_id` conditions
+    never trigger lazy loads in async SQLAlchemy."""
+    if not needed or workspace_id is None:
+        return {}
+    result = await session.execute(
+        select(Category.id, Category.group_id).where(Category.workspace_id == workspace_id)
+    )
+    return {row.id: row.group_id for row in result}
+
+
+async def _get_split_category_ids(
+    session: AsyncSession,
+    workspace_id: uuid.UUID | None,
+    transactions: Iterable[Transaction],
+    *,
+    needed: bool,
+) -> dict[uuid.UUID, list[uuid.UUID]]:
+    """Preload category-line category UUIDs for split transactions only when a
+    rule actually evaluates a category or category-group condition."""
+    if not needed:
+        return {}
+    split_tx_ids = [
+        tx.id for tx in transactions
+        if getattr(tx, "has_category_lines", False) and getattr(tx, "id", None) is not None
+    ]
+    if not split_tx_ids:
+        return {}
+    stmt = select(
+        TransactionCategoryLine.transaction_id,
+        TransactionCategoryLine.category_id,
+    ).where(TransactionCategoryLine.transaction_id.in_(split_tx_ids))
+    if workspace_id is not None:
+        stmt = stmt.where(TransactionCategoryLine.workspace_id == workspace_id)
+    result = await session.execute(stmt)
+    by_tx: dict[uuid.UUID, list[uuid.UUID]] = {}
+    for tx_id, cat_id in result:
+        by_tx.setdefault(tx_id, []).append(cat_id)
+    return by_tx
+
+
+@dataclass(frozen=True)
+class WorkspaceRules:
+    """What every rule pass in one workspace reads, loaded once for a batch.
+
+    A batch (an import) runs the rules on each of its rows, and the rules,
+    the payees they name and the categories they may file under do not
+    change between rows; asking for them again per row was most of an
+    import's queries (#1919).
+    """
+
+    workspace_id: uuid.UUID
+    rules: tuple[Rule, ...]
+    existing_payee_ids: frozenset[uuid.UUID]
+    assignable_category_ids: frozenset[uuid.UUID]
+    category_group_map: Mapping[uuid.UUID, uuid.UUID | None] = field(default_factory=dict)
+
+
+async def load_workspace_rules(
+    session: AsyncSession, workspace_id: uuid.UUID
+) -> WorkspaceRules:
+    """The active rules of a workspace and what they check, for a batch."""
+    result = await session.execute(
+        select(Rule)
+        .where(Rule.workspace_id == workspace_id, Rule.is_active == True)
+        .order_by(Rule.priority, Rule.id)
+    )
+    rules = tuple(result.scalars().all())
+    return WorkspaceRules(
+        workspace_id=workspace_id,
+        rules=rules,
+        existing_payee_ids=frozenset(await get_existing_rule_payee_ids(session, rules)),
+        assignable_category_ids=frozenset(
+            await get_assignable_category_ids(session, workspace_id)
+        ),
+        category_group_map=await _get_category_group_map(
+            session,
+            workspace_id,
+            needed=_rules_use_condition_fields(rules, {"category_group_id"}),
+        ),
+    )
 
 
 async def apply_rules_to_transaction(
     session: AsyncSession, user_id: uuid.UUID, transaction: Transaction,
     skip_category_rules: bool = False,
+    *,
+    skip_description: bool = False,
+    skip_payee: bool = False,
+    seed_category_id: uuid.UUID | None = None,
+    split_category_ids: Collection[uuid.UUID] | None = None,
+    workspace_rules: WorkspaceRules | None = None,
 ) -> None:
     """Apply all active rules to a transaction, modifying it in-place. Commits nothing.
 
@@ -1196,34 +1347,267 @@ async def apply_rules_to_transaction(
     haven't been migrated to pass workspace_id directly; rules are scoped by
     workspace via the transaction's own workspace_id when available, falling
     back to the legacy user filter so historical rows still match.
+
+    `workspace_rules`, from `load_workspace_rules` for the transaction's own
+    workspace, spares a batch the same lookups on every row.
+
+    The first matching rule that adds the row to a group is kept on it for
+    `share_by_rule`, which the caller runs once the row is settled: flushed,
+    with any split it brings already in place. The link actions of the
+    matching rules are kept the same way, for `settle_rows_by_rule`.
     """
-    rule_filter = Rule.user_id == user_id
-    if getattr(transaction, "workspace_id", None) is not None:
-        rule_filter = Rule.workspace_id == transaction.workspace_id
-    result = await session.execute(
-        select(Rule)
-        .where(rule_filter, Rule.is_active == True)
-        .order_by(Rule.priority, Rule.id)
-    )
-    rules = result.scalars().all()
+    workspace_id = getattr(transaction, "workspace_id", None)
+    if workspace_rules is not None and workspace_rules.workspace_id == workspace_id:
+        rules = workspace_rules.rules
+        existing_payees = workspace_rules.existing_payee_ids
+        assignable_categories = workspace_rules.assignable_category_ids
+        category_group_map = workspace_rules.category_group_map
+    else:
+        rule_filter = Rule.user_id == user_id
+        if workspace_id is not None:
+            rule_filter = Rule.workspace_id == workspace_id
+        result = await session.execute(
+            select(Rule)
+            .where(rule_filter, Rule.is_active == True)
+            .order_by(Rule.priority, Rule.id)
+        )
+        rules = result.scalars().all()
+        existing_payees = await get_existing_rule_payee_ids(session, rules)
+        # None means "do not filter": a transaction with no workspace at hand
+        # has no category list to check against.
+        assignable_categories = (
+            await get_assignable_category_ids(session, workspace_id)
+            if workspace_id is not None
+            else None
+        )
+        category_group_map = await _get_category_group_map(
+            session,
+            workspace_id,
+            needed=_rules_use_condition_fields(rules, {"category_group_id"}),
+        )
 
-    category_set = transaction.category_id is not None or skip_category_rules
-    hidden_categories = (
-        await get_hidden_category_ids(session, transaction.workspace_id)
-        if getattr(transaction, "workspace_id", None) is not None
-        else set()
+    if split_category_ids is not None:
+        tx_split_categories: Collection[uuid.UUID] | None = split_category_ids
+    else:
+        split_cats = await _get_split_category_ids(
+            session,
+            workspace_id,
+            [transaction],
+            needed=_rules_use_condition_fields(rules, _CATEGORY_CONDITION_FIELDS),
+        )
+        tx_split_categories = split_cats.get(transaction.id) if transaction.id else None
+
+    # A row split across categories is categorized: its lines hold the
+    # categories and its own category_id stays null. When `seed_category_id`
+    # is supplied (e.g. a CSV fallback category), expose it to category
+    # conditions during this pass while keeping `category_set=False` so a
+    # matching `set_category` rule still wins; if no rule assigns a category,
+    # restore `transaction.category_id` to None so downstream fallbacks (such
+    # as a split recurring bill before CSV fallback) run in their normal order.
+    used_seed = (
+        seed_category_id is not None
+        and transaction.category_id is None
+        and not transaction.has_category_lines
+        and not tx_split_categories
+    )
+    if used_seed:
+        transaction.category_id = seed_category_id
+    category_set = (
+        (transaction.category_id is not None and not used_seed)
+        or transaction.has_category_lines
+        or bool(tx_split_categories)
+        or skip_category_rules
+    )
+    transfer_unsafe_categories = await get_transfer_unsafe_category_ids(
+        session, getattr(transaction, "workspace_id", None), [transaction]
     )
 
-    for rule in rules:
-        conditions = rule.conditions or []
-        actions = rule.actions or []
-        if evaluate_conditions(rule.conditions_op, conditions, transaction):
-            category_set = apply_rule_actions(
-                actions,
+    sharing_rule = None
+    rule_assigned_category = False
+    setattr(transaction, rule_asset_links.PENDING_LINKS, None)
+    try:
+        for rule in rules:
+            conditions = rule.conditions or []
+            actions = rule.actions or []
+            if evaluate_conditions(
+                rule.conditions_op,
+                conditions,
                 transaction,
-                category_set,
-                hidden_category_ids=hidden_categories,
-            )
+                category_group_map=category_group_map,
+                split_category_ids=tx_split_categories,
+            ):
+                rule_asset_links.keep_pending(transaction, _link_action(actions))
+                was_set = category_set
+                category_set = apply_rule_actions(
+                    actions,
+                    transaction,
+                    category_set,
+                    skip_description=skip_description,
+                    skip_payee=skip_payee,
+                    assignable_category_ids=assignable_categories,
+                    existing_payee_ids=existing_payees,
+                    ignored_category_ids=transfer_unsafe_categories,
+                )
+                if not was_set and category_set:
+                    rule_assigned_category = True
+                if sharing_rule is None and _group_action(actions) is not None:
+                    sharing_rule = rule
+    finally:
+        if used_seed and not rule_assigned_category:
+            transaction.category_id = None
+    setattr(transaction, "_sharing_rule", sharing_rule)
+
+
+def _group_action(actions: list | None):
+    """A rule's `add_to_group` action, or None."""
+    return next((a for a in actions or [] if _rule_item_value(a, "op") == "add_to_group"), None)
+
+
+def _link_action(actions: list | None) -> RuleAssetLink | None:
+    """A rule's `link_to_asset` action, or None; also when its stored value
+    does not read, so the rule's other actions and the batch go on."""
+    action = next((a for a in actions or [] if _rule_item_value(a, "op") == "link_to_asset"), None)
+    if action is None:
+        return None
+    try:
+        return RuleAssetLink.model_validate(_rule_item_value(action, "value"))
+    except ValueError:
+        return None
+
+
+async def keep_sharing_rule(session: AsyncSession, transaction: Transaction) -> None:
+    """For a row the rules pass skips because its category was chosen by
+    hand: keep the first matching rule that adds it to a group, for
+    `share_by_rule`, and the matching rules' link actions, for
+    `rule_asset_links.link_rows`, and leave the row itself as it was entered."""
+    rules = (await session.scalars(
+        select(Rule)
+        .where(Rule.workspace_id == transaction.workspace_id, Rule.is_active == True)
+        .order_by(Rule.priority, Rule.id)
+    )).all()
+    category_group_map = await _get_category_group_map(
+        session,
+        transaction.workspace_id,
+        needed=_rules_use_condition_fields(rules, {"category_group_id"}),
+    )
+    matching = [
+        rule for rule in rules
+        if (
+            _group_action(rule.actions) is not None
+            or _link_action(rule.actions) is not None
+        )
+        and evaluate_conditions(
+            rule.conditions_op, rule.conditions or [], transaction,
+            category_group_map=category_group_map,
+        )
+    ]
+    setattr(transaction, "_sharing_rule", next(
+        (rule for rule in matching if _group_action(rule.actions) is not None), None
+    ))
+    setattr(transaction, rule_asset_links.PENDING_LINKS, None)
+    for rule in matching:
+        rule_asset_links.keep_pending(transaction, _link_action(rule.actions))
+
+
+async def link_posted_row(session: AsyncSession, transaction: Transaction) -> None:
+    """Link a credit the user just confirmed as posted: rules leave a pending
+    one alone until then (`rule_asset_links`). The rules run on a copy, from
+    the text it arrived with, as a re-apply reads it, then on the row as it is
+    now; only their links are kept, tried in that order."""
+    if transaction.type != "credit":
+        return
+    arrived = _rule_preview(transaction)
+    if arrived.description_is_rule_managed and arrived.original_description is not None:
+        arrived.description = arrived.original_description
+    links: list[RuleAssetLink] = []
+    for copy in (arrived, _rule_preview(transaction)):
+        await apply_rules_to_transaction(session, transaction.user_id, copy)
+        links += rule_asset_links.pending(copy)
+    setattr(transaction, rule_asset_links.PENDING_LINKS, links)
+    await rule_asset_links.link_rows(session, [transaction])
+
+
+async def share_by_rule(
+    session: AsyncSession,
+    transaction: Transaction,
+    rule: Rule | None = None,
+    *,
+    tell: bool = True,
+) -> bool:
+    """Add a row to the group of `rule`'s `add_to_group` action, by default
+    the rule the last rule pass matched on the row.
+
+    The split is the bulk "Add to group" one, made by the rule's owner; the
+    row's author still paid. As in bulk, only an expense not yet shared, not
+    a transfer leg and not split across categories; and only a posted one,
+    since the bank may still change or drop a pending row, and a sync keeps a
+    shared one. The group sits in JSON with no foreign key, so a rule can
+    outlive it: then nothing is shared and the other actions stand.
+    `tell=False` leaves telling the group to a caller sharing many rows.
+    """
+    if rule is None:
+        rule = getattr(transaction, "_sharing_rule", None)
+    action = _group_action(rule.actions) if rule is not None else None
+    if (
+        rule is None
+        or action is None
+        or transaction.type != "debit"
+        or transaction.status != "posted"
+        or transaction.transfer_pair_id is not None
+        or transaction.has_category_lines
+    ):
+        return False
+    # Locked like the bulk action, so a share, a split across categories or a
+    # new amount saved in between waits and is then seen below. The row is
+    # read again, not trusted as loaded: transfer detection writes the pair
+    # with an UPDATE it does not see, and another request may have changed it.
+    # This session's own changes are written first, so the refresh keeps them.
+    await session.flush()
+    await session.refresh(
+        transaction,
+        ["amount", "currency", "type", "status", "transfer_pair_id", "has_category_lines"],
+        with_for_update=True,
+    )
+    if (
+        transaction.type != "debit"
+        or transaction.status != "posted"
+        or transaction.transfer_pair_id is not None
+        or transaction.has_category_lines
+    ) or await session.scalar(
+        select(TransactionSplit.id).where(TransactionSplit.transaction_id == transaction.id)
+    ) is not None:
+        return False
+    try:
+        share = RuleGroupShare.model_validate(_rule_item_value(action, "value"))
+        payload = await _group_splits(session, transaction.workspace_id, rule.user_id, share)
+        await split_service.replace_splits(session, transaction, payload, rule.user_id)
+    except ValueError:
+        return False
+    if tell:
+        await notification_service.expenses_shared(session, rule.user_id, [transaction])
+    return True
+
+
+# Rows a sync settled while reading, kept on the session until the sync
+# shares its rows after transfer detection.
+_DEFERRED_SHARES = "rule_service.deferred_shares"
+
+
+async def settle_rows_by_rule(session: AsyncSession, rows: Iterable[Transaction]) -> None:
+    """Run what a rules pass kept for after transfer detection, on each row
+    and on the settled rows waiting on the session: `share_by_rule` with
+    the rule it kept, then one notification per rule owner for what was
+    shared, as `apply_all_rules` sends, instead of one per row; and the
+    holding links of its matching rules (`rule_asset_links.link_rows`)."""
+    shared: dict[uuid.UUID, list[Transaction]] = {}
+    settled = [*rows, *session.info.pop(_DEFERRED_SHARES, [])]
+    for tx in settled:
+        rule = getattr(tx, "_sharing_rule", None)
+        if rule is not None and await share_by_rule(session, tx, rule, tell=False):
+            shared.setdefault(rule.user_id, []).append(tx)
+    for user_id, txs in shared.items():
+        await notification_service.expenses_shared(session, user_id, txs)
+    await rule_asset_links.link_rows(session, settled)
 
 
 def _rule_effect_state(tx: Transaction) -> tuple:
@@ -1240,6 +1624,7 @@ def _rule_effect_state(tx: Transaction) -> tuple:
         tx.description_is_rule_managed,
         tx.notes,
         tx.is_ignored,
+        tx.hide_from_dashboard,
     )
 
 
@@ -1254,6 +1639,8 @@ async def preview_rule(
     overwrite_existing_categories: bool = False,
     limit: int = 20,
     offset: int = 0,
+    user_id: uuid.UUID | None = None,
+    link_assets: bool = True,
 ) -> RulePreviewResponse:
     """Report which existing transactions an unsaved rule would match.
 
@@ -1271,17 +1658,29 @@ async def preview_rule(
     With either off, the matches are still listed — they are what the
     conditions select, which is worth seeing — but nothing is reported as
     changing, because saving would change nothing.
+
+    `link_assets=False` leaves a link action out, for a caller that may not
+    read the holdings.
     """
     will_apply = is_active and apply_to_existing
-    await _validate_rule_definition(session, workspace_id, conditions, actions or [])
+    await validate_rule_definition(session, workspace_id, conditions, actions or [])
 
+    needs_raw_data = any(
+        _rule_item_value(leaf, "field") == "provider_category"
+        for leaf in _flatten_conditions(conditions or [])
+    )
     # Every transaction is evaluated in Python, so only the columns the engine
-    # reads and `_rule_preview` copies are worth fetching — notably not
-    # `raw_data`, whose provider payloads dwarf the rest of the row and which
-    # no condition or action can see.
+    # reads and `_rule_preview` copies are worth fetching. Provider payloads in
+    # `raw_data` dwarf the rest of the row, so it comes along only when a
+    # condition can see it.
+    preview_columns = (
+        (*_PREVIEW_COLUMNS, Transaction.raw_data)
+        if needs_raw_data
+        else _PREVIEW_COLUMNS
+    )
     result = await session.execute(
         select(Transaction)
-        .options(load_only(*_PREVIEW_COLUMNS))
+        .options(load_only(*preview_columns))
         .where(
             Transaction.workspace_id == workspace_id,
             Transaction.source != "opening_balance",
@@ -1293,44 +1692,146 @@ async def preview_rule(
     )
     transactions = result.scalars().all()
 
-    category_rows = await session.execute(
-        select(Category.id, Category.name).where(Category.workspace_id == workspace_id)
-    )
+    category_rows = (
+        await session.execute(
+            select(Category.id, Category.name, Category.group_id).where(
+                Category.workspace_id == workspace_id
+            )
+        )
+    ).all()
     category_names = {row.id: row.name for row in category_rows}
+    category_group_map = {row.id: row.group_id for row in category_rows}
+    split_cats = await _get_split_category_ids(
+        session,
+        workspace_id,
+        transactions,
+        needed=_conditions_use_fields(conditions or [], _CATEGORY_CONDITION_FIELDS),
+    )
 
     action_dicts = [
         action if isinstance(action, dict) else action.model_dump() for action in actions or []
     ]
 
+    # The save path skips `set_category` at an unavailable target, so a preview that
+    # did not would promise a move that saving never makes.
+    assignable_categories = await get_assignable_category_ids(session, workspace_id)
+    transfer_unsafe_categories = await get_transfer_unsafe_category_ids(
+        session, workspace_id, transactions
+    )
+
     matched = 0
     changed = 0
+    shared = 0
     sample: list[RulePreviewItem] = []
+    # An "Add to group" action shares nothing when its group is gone or
+    # archived, and then the preview promises nothing either. `user_id` is
+    # whoever would save the rule, the one the share is checked for.
+    group_action = _group_action(action_dicts) if will_apply else None
+    can_share = group_action is not None
+    if can_share and user_id is not None:
+        try:
+            share = RuleGroupShare.model_validate(_rule_item_value(group_action, "value"))
+            await _group_splits(session, workspace_id, user_id, share)
+        except ValueError:
+            can_share = False
+    # A "Link to holding" action, checked as saving would run it: only with
+    # the assets module, against the workspace's holdings as they are now.
+    link_context = None
+    link = _link_action(action_dicts) if will_apply and link_assets else None
+    if link is not None:
+        link_context = await rule_asset_links.load_context(session, workspace_id, preview=True)
+    linked = 0
+    # The rows the action would leave because they are shared already.
+    already_shared = set(
+        await session.scalars(
+            select(TransactionSplit.transaction_id)
+            .join(Transaction, Transaction.id == TransactionSplit.transaction_id)
+            .where(Transaction.workspace_id == workspace_id)
+        )
+    ) if can_share else set()
 
     for tx in transactions:
-        matches = evaluate_conditions(conditions_op, conditions or [], tx)
+        tx_split_categories = split_cats.get(tx.id)
+        matches = evaluate_conditions(
+            conditions_op,
+            conditions or [],
+            tx,
+            category_group_map=category_group_map,
+            split_category_ids=tx_split_categories,
+        )
         # A rule that renamed this row before should still recognise it, so a
         # miss is retried against the original text — same as apply_single_rule.
         if not matches and tx.original_description is not None:
-            original_target = _rule_preview(tx)
+            original_target = _rule_preview(tx, include_raw_data=needs_raw_data)
             original_target.description = tx.original_description
-            matches = evaluate_conditions(conditions_op, conditions or [], original_target)
+            matches = evaluate_conditions(
+                conditions_op,
+                conditions or [],
+                original_target,
+                category_group_map=category_group_map,
+                split_category_ids=tx_split_categories,
+            )
         if not matches:
             continue
         matched += 1
         # An untouched copy when nothing is applied, so `new_category_*` below
         # simply mirrors what the transaction already has.
-        draft = _rule_preview(tx)
-        will_change = False
+        draft = _rule_preview(tx, include_raw_data=needs_raw_data)
+        will_change = will_share = False
+        link_read: RulePreviewLink | None = None
+        link_skip: str | None = None
         if will_apply:
             before = _rule_effect_state(draft)
             apply_rule_actions(
                 action_dicts,
                 draft,
-                category_already_set=tx.category_id is not None
-                and not overwrite_existing_categories,
+                # Overwriting never undoes a split across categories.
+                category_already_set=tx.has_category_lines
+                or (tx.category_id is not None and not overwrite_existing_categories),
                 skip_description=_has_manual_description(tx),
+                assignable_category_ids=assignable_categories,
+                ignored_category_ids=transfer_unsafe_categories,
             )
-            will_change = _rule_effect_state(draft) != before
+            will_share = (
+                can_share
+                and tx.type == "debit"
+                and tx.status == "posted"
+                and tx.transfer_pair_id is None
+                and not tx.has_category_lines
+                and tx.id not in already_shared
+            )
+            shared += will_share
+            # Only a credit is ever linked: on any other row the action has
+            # nothing to say. The draft carries what the rule's other actions
+            # did (an `ignore` makes the credit one no link takes).
+            if link and link_context and tx.type == "credit":
+                asset, link_skip = rule_asset_links.plan(draft, link, link_context)
+                if asset is not None:
+                    try:
+                        gross, tax = await asset_income_service.whole_credit_figures(
+                            session, tx, asset.currency, link.withholding_rate,
+                            link.cash_basis,
+                        )
+                    except ValueError:
+                        link_skip = rule_asset_links.SKIP_NOT_ELIGIBLE
+                    else:
+                        link_read = RulePreviewLink(
+                            asset_id=asset.id,
+                            asset_name=asset.name,
+                            ticker=asset.ticker,
+                            asset_type=asset.type,
+                            isin=asset.isin,
+                            income_type=link.income_type,
+                            currency=asset.currency,
+                            gross=None if gross is None else float(gross),
+                            tax_withheld=None if tax is None else float(tax),
+                        )
+                        linked += 1
+            # Saving counts a row it only shares or links as changed, and so
+            # does this.
+            will_change = (
+                will_share or link_read is not None or _rule_effect_state(draft) != before
+            )
             if will_change:
                 changed += 1
         # `matched` has just counted this row, so `matched - 1` is its index
@@ -1346,15 +1847,21 @@ async def preview_rule(
                     type=tx.type,
                     current_category_id=tx.category_id,
                     current_category_name=category_names.get(tx.category_id),
+                    current_has_category_lines=bool(tx.has_category_lines),
                     new_category_id=draft.category_id,
                     new_category_name=category_names.get(draft.category_id),
                     will_change=will_change,
+                    will_share=will_share,
+                    link=link_read,
+                    link_skip=link_skip,
                 )
             )
 
     return RulePreviewResponse(
         matched=matched,
         will_change=changed,
+        will_share=shared,
+        will_link=linked,
         will_apply=will_apply,
         sample=sample,
         offset=offset,
@@ -1391,19 +1898,50 @@ async def apply_single_rule(
     conditions = rule.conditions or []
     actions = rule.actions or []
 
-    hidden_categories = await get_hidden_category_ids(session, workspace_id)
-    count = 0
+    assignable_categories = await get_assignable_category_ids(session, workspace_id)
+    existing_payees = await get_existing_rule_payee_ids(session, [rule])
+    category_group_map = await _get_category_group_map(
+        session,
+        workspace_id,
+        needed=_conditions_use_fields(conditions, {"category_group_id"}),
+    )
+    split_cats = await _get_split_category_ids(
+        session,
+        workspace_id,
+        transactions,
+        needed=_conditions_use_fields(conditions, _CATEGORY_CONDITION_FIELDS),
+    )
+    transfer_unsafe_categories = await get_transfer_unsafe_category_ids(
+        session, workspace_id, transactions
+    )
+    changed: set[uuid.UUID] = set()
+    to_link: list[Transaction] = []
+    shared: list[Transaction] = []
     for tx in transactions:
-        matches = evaluate_conditions(rule.conditions_op, conditions, tx)
+        tx_split_categories = split_cats.get(tx.id)
+        matches = evaluate_conditions(
+            rule.conditions_op,
+            conditions,
+            tx,
+            category_group_map=category_group_map,
+            split_category_ids=tx_split_categories,
+        )
         if not matches and tx.original_description is not None:
             original_target = _rule_preview(tx)
             original_target.description = tx.original_description
             matches = evaluate_conditions(
-                rule.conditions_op, conditions, original_target
+                rule.conditions_op,
+                conditions,
+                original_target,
+                category_group_map=category_group_map,
+                split_category_ids=tx_split_categories,
             )
         if not matches:
             continue
 
+        setattr(tx, rule_asset_links.PENDING_LINKS, None)
+        rule_asset_links.keep_pending(tx, _link_action(actions))
+        to_link.append(tx)
         before = (
             tx.category_id,
             tx.payee_id,
@@ -1412,14 +1950,18 @@ async def apply_single_rule(
             tx.description_is_rule_managed,
             tx.notes,
             tx.is_ignored,
+            tx.hide_from_dashboard,
         )
         apply_rule_actions(
             actions,
             tx,
-            category_already_set=tx.category_id is not None
-            and not overwrite_existing_categories,
+            # Overwriting never undoes a split across categories.
+            category_already_set=tx.has_category_lines
+            or (tx.category_id is not None and not overwrite_existing_categories),
             skip_description=_has_manual_description(tx),
-            hidden_category_ids=hidden_categories,
+            assignable_category_ids=assignable_categories,
+            existing_payee_ids=existing_payees,
+            ignored_category_ids=transfer_unsafe_categories,
         )
         after = (
             tx.category_id,
@@ -1429,16 +1971,31 @@ async def apply_single_rule(
             tx.description_is_rule_managed,
             tx.notes,
             tx.is_ignored,
+            tx.hide_from_dashboard,
         )
-        if before != after:
-            count += 1
+        if await share_by_rule(session, tx, rule, tell=False):
+            shared.append(tx)
+            changed.add(tx.id)
+        elif before != after:
+            changed.add(tx.id)
 
+    changed |= await rule_asset_links.link_rows(session, to_link)
+    if shared:
+        await notification_service.expenses_shared(session, rule.user_id, shared)
     await session.commit()
-    return count
+    return len(changed)
 
 
-async def apply_all_rules(session: AsyncSession, workspace_id: uuid.UUID) -> int:
-    """Reset rule-managed fields and reapply active rules in priority order."""
+async def apply_all_rules(
+    session: AsyncSession, workspace_id: uuid.UUID, *, link_assets: bool = True
+) -> int:
+    """Reset rule-managed fields and reapply active rules in priority order.
+
+    Notes are rebuilt only when a matching rule appends note text.
+    A share among people is never reset; a matching row not shared yet is added.
+    Neither is a link to a holding: a credit with none yet is linked, unless
+    `link_assets` is off (a caller that may not write the holdings).
+    """
     result = await session.execute(
         select(Transaction).where(
             Transaction.workspace_id == workspace_id,
@@ -1454,8 +2011,24 @@ async def apply_all_rules(session: AsyncSession, workspace_id: uuid.UUID) -> int
     )
     rules = rules_result.scalars().all()
 
-    hidden_categories = await get_hidden_category_ids(session, workspace_id)
+    assignable_categories = await get_assignable_category_ids(session, workspace_id)
+    existing_payees = await get_existing_rule_payee_ids(session, rules)
+    category_group_map = await _get_category_group_map(
+        session,
+        workspace_id,
+        needed=_rules_use_condition_fields(rules, {"category_group_id"}),
+    )
+    split_cats = await _get_split_category_ids(
+        session,
+        workspace_id,
+        transactions,
+        needed=_rules_use_condition_fields(rules, _CATEGORY_CONDITION_FIELDS),
+    )
+    transfer_unsafe_categories = await get_transfer_unsafe_category_ids(
+        session, workspace_id, transactions
+    )
     count = 0
+    shared: dict[uuid.UUID, list[Transaction]] = {}
     for tx in transactions:
         preserve_manual_description = _has_manual_description(tx)
         before = (
@@ -1466,28 +2039,62 @@ async def apply_all_rules(session: AsyncSession, workspace_id: uuid.UUID) -> int
             tx.description_is_rule_managed,
             tx.notes,
             tx.is_ignored,
+            tx.hide_from_dashboard,
         )
         if tx.description_is_rule_managed:
             if tx.original_description is not None:
                 tx.description = tx.original_description
             tx.description_is_rule_managed = False
         matched = False
-        category_set = False
+        notes_reset = False
+        # A split row keeps its lines through a re-apply.
+        category_set = tx.has_category_lines
+        sharing_rule = None
+        setattr(tx, rule_asset_links.PENDING_LINKS, None)
+        tx_split_categories = split_cats.get(tx.id)
         for rule in rules:
             conditions = rule.conditions or []
             actions = rule.actions or []
-            if evaluate_conditions(rule.conditions_op, conditions, tx):
+            if evaluate_conditions(
+                rule.conditions_op,
+                conditions,
+                tx,
+                category_group_map=category_group_map,
+                split_category_ids=tx_split_categories,
+            ):
+                if link_assets:
+                    rule_asset_links.keep_pending(tx, _link_action(actions))
                 if not matched:
-                    tx.category_id = None
-                    tx.notes = None
+                    # Only clear an existing category when the matching rule
+                    # intends to re-categorize; otherwise a rule matching on
+                    # `category_id`/`category_group_id` to append notes or set a
+                    # payee would wipe the very category that triggered it.
+                    if not tx.has_category_lines and any(
+                        _rule_item_value(action, "op") == "set_category"
+                        for action in actions
+                    ):
+                        tx.category_id = None
                     matched = True
+                if not notes_reset and any(
+                    action.get("op") == "append_notes"
+                    and 0 < len(str(action.get("value") or "").strip()) <= NOTES_MAX_LENGTH
+                    for action in actions
+                ):
+                    tx.notes = None
+                    notes_reset = True
                 category_set = apply_rule_actions(
                     actions,
                     tx,
                     category_set,
                     skip_description=preserve_manual_description,
-                    hidden_category_ids=hidden_categories,
+                    assignable_category_ids=assignable_categories,
+                    existing_payee_ids=existing_payees,
+                    ignored_category_ids=transfer_unsafe_categories,
                 )
+                if sharing_rule is None and _group_action(actions) is not None:
+                    sharing_rule = rule
+        if sharing_rule is not None and await share_by_rule(session, tx, sharing_rule, tell=False):
+            shared.setdefault(sharing_rule.user_id, []).append(tx)
 
         after = (
             tx.category_id,
@@ -1497,9 +2104,14 @@ async def apply_all_rules(session: AsyncSession, workspace_id: uuid.UUID) -> int
             tx.description_is_rule_managed,
             tx.notes,
             tx.is_ignored,
+            tx.hide_from_dashboard,
         )
         if matched or before != after:
             count += 1
 
+    # Every row linked was counted already: a rule matched it.
+    await rule_asset_links.link_rows(session, transactions)
+    for user_id, txs in shared.items():
+        await notification_service.expenses_shared(session, user_id, txs)
     await session.commit()
     return count

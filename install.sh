@@ -15,6 +15,8 @@ warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
 error()   { echo -e "${RED}[ERROR]${NC} $*"; exit 1; }
 
 REPO_URL="https://github.com/securo-finance/securo.git"
+INSTALL_DIR="securo"
+REPO_OUTDATED=
 COMPOSE_FILE="docker-compose.prod.yml"
 HEALTH_URL="http://localhost:8000/api/health"
 HEALTH_TIMEOUT=60
@@ -104,37 +106,6 @@ is_docker_compose_v2() {
   command -v docker-compose > /dev/null 2>&1 && docker-compose version 2>/dev/null | grep -Eq 'Docker Compose version v?2|v2'
 }
 
-version_at_least() {
-  local version="${1%%[-+]*}"
-  local minimum="${2%%[-+]*}"
-  local IFS=.
-  local -a version_parts minimum_parts
-  local version_part minimum_part i
-
-  [ -n "$version" ] || return 1
-
-  read -r -a version_parts <<< "$version"
-  read -r -a minimum_parts <<< "$minimum"
-
-  for i in 0 1 2; do
-    version_part="${version_parts[$i]:-0}"
-    minimum_part="${minimum_parts[$i]:-0}"
-    version_part="${version_part//[^0-9]/}"
-    minimum_part="${minimum_part//[^0-9]/}"
-    version_part="${version_part:-0}"
-    minimum_part="${minimum_part:-0}"
-
-    if ((10#$version_part > 10#$minimum_part)); then
-      return 0
-    fi
-    if ((10#$version_part < 10#$minimum_part)); then
-      return 1
-    fi
-  done
-
-  return 0
-}
-
 check_podman_compose_version() {
   local pc_version
 
@@ -142,14 +113,6 @@ check_podman_compose_version() {
   # podman-compose version; target the compose line explicitly.
   pc_version=$(podman-compose --version 2>&1 | grep -i 'podman-compose version' | awk '{print $NF}' || true)
   info "podman-compose ${pc_version:-unknown} found"
-
-  # 1.6.0 is the first release that resolves nested ${VAR:-${OTHER:-x}}
-  # interpolation. Below it, FRONTEND_URL is handed to the containers with the
-  # inner ${FRONTEND_PORT:-3000} left as literal text, which silently breaks
-  # CORS, passkeys, and the OAuth callbacks.
-  if [ -n "$pc_version" ] && ! version_at_least "$pc_version" "1.6.0"; then
-    warn "podman-compose $pc_version is old. Upgrade to >= 1.6.0: earlier versions leave FRONTEND_URL unresolved and break login callbacks."
-  fi
 }
 
 resolve_compose_command() {
@@ -277,15 +240,56 @@ wait_for_container_runtime() {
 }
 
 # ── Repository Setup ─────────────────────────────────────────────────────────
+update_repo() {
+  if ! command -v git > /dev/null 2>&1; then
+    warn "git is not installed, skipping the repository update"
+    return
+  fi
+
+  # git also answers from an enclosing checkout, so only pull when the
+  # repository root is this folder: the pull must never touch another project.
+  local worktree_root
+  worktree_root=$(git rev-parse --show-toplevel 2>/dev/null || true)
+  if [ "$worktree_root" != "$(pwd -P)" ]; then
+    warn "Not a git checkout of Securo, skipping the repository update"
+    return
+  fi
+
+  info "Updating Securo repository..."
+  if git pull --ff-only --quiet; then
+    success "Repository updated"
+  else
+    # The files keep the version they have, so the images are kept too:
+    # pulling the newest ones here would run code newer than this folder.
+    REPO_OUTDATED=1
+    warn "Could not update the repository files. Continuing with the version already here."
+  fi
+}
+
 setup_repo() {
   if [ -f "$COMPOSE_FILE" ]; then
     info "Found $COMPOSE_FILE in current directory"
+    update_repo
+    return
+  fi
+
+  if [ -e "$INSTALL_DIR" ] && [ ! -d "$INSTALL_DIR" ]; then
+    error "'$INSTALL_DIR' already exists and is not a directory. Move it out of the way or run this script from another directory."
+  fi
+
+  if [ -d "$INSTALL_DIR" ]; then
+    if [ ! -f "$INSTALL_DIR/$COMPOSE_FILE" ]; then
+      error "'$INSTALL_DIR' already exists but does not look like a Securo installation (no $COMPOSE_FILE in it). Move it out of the way or run this script from another directory."
+    fi
+    info "Found an existing Securo installation in $INSTALL_DIR"
+    cd "$INSTALL_DIR"
+    update_repo
     return
   fi
 
   info "Cloning Securo repository..."
-  git clone "$REPO_URL" securo
-  cd securo
+  git clone "$REPO_URL" "$INSTALL_DIR"
+  cd "$INSTALL_DIR"
   success "Repository cloned"
 }
 
@@ -300,23 +304,34 @@ generate_env() {
 
   if command -v openssl &> /dev/null; then
     SECRET_KEY=$(openssl rand -hex 32)
+    MCP_JWT_SECRET=$(openssl rand -hex 32)
   else
     SECRET_KEY=$(head -c 32 /dev/urandom | xxd -p | tr -d '\n')
+    MCP_JWT_SECRET=$(head -c 32 /dev/urandom | xxd -p | tr -d '\n')
   fi
 
   cat > .env <<EOF
 SECRET_KEY=$SECRET_KEY
+# Signs the optional AI Agents MCP server's tokens. Generated now so enabling
+# Agents later needs no extra step. Rotating it invalidates MCP tokens.
+AGENTS_MCP_JWT_SECRET=$MCP_JWT_SECRET
 PLUGGY_CLIENT_ID=
 PLUGGY_CLIENT_SECRET=
 EOF
 
-  success ".env file created with a random SECRET_KEY"
+  success ".env file created with a random SECRET_KEY and MCP signing key"
 }
 
 # ── Start Services ───────────────────────────────────────────────────────────
 start_services() {
-  info "Pulling latest images..."
-  "${COMPOSE_CMD[@]}" -f "$COMPOSE_FILE" pull
+  if [ -n "$REPO_OUTDATED" ]; then
+    # `up` pulls only what is missing locally, so the stack keeps matching
+    # the folder: the images already here are reused instead of replaced.
+    info "Keeping the images already on this machine, so the app stays on this version; an image missing from it is downloaded anyway."
+  else
+    info "Pulling latest images..."
+    "${COMPOSE_CMD[@]}" -f "$COMPOSE_FILE" pull
+  fi
 
   info "Starting Securo..."
   "${COMPOSE_CMD[@]}" -f "$COMPOSE_FILE" up -d
@@ -346,6 +361,8 @@ wait_for_health() {
 
 # ── Main ─────────────────────────────────────────────────────────────────────
 main() {
+  LAUNCH_DIR="$(pwd)"
+
   echo ""
   echo -e "${BOLD}╔══════════════════════════════════════╗${NC}"
   echo -e "${BOLD}║         Securo Installer             ║${NC}"
@@ -370,6 +387,9 @@ main() {
   echo -e "    ${BLUE}$COMPOSE_CMD_DISPLAY -f $COMPOSE_FILE logs -f${NC}    # View logs"
   echo -e "    ${BLUE}$COMPOSE_CMD_DISPLAY -f $COMPOSE_FILE ps${NC}         # Container status"
   echo -e "    ${BLUE}$COMPOSE_CMD_DISPLAY -f $COMPOSE_FILE down${NC}       # Stop Securo"
+  echo ""
+  echo -e "  To update, run this installer again from:"
+  echo -e "    ${BLUE}${LAUNCH_DIR}${NC}"
   echo ""
 }
 

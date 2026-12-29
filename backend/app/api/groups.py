@@ -1,8 +1,11 @@
 import uuid
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.module_gate import require_module
+from app.services.module_service import ModuleId
 from app.core.database import get_async_session
 from app.core.workspace_context import (
     WorkspaceContext,
@@ -16,27 +19,40 @@ from app.schemas.group import (
     GroupMemberRead,
     GroupMemberUpdate,
     GroupRead,
+    GroupSummary,
     GroupUpdate,
 )
 from app.schemas.group_settlement import (
     GroupSettlementCreate,
     GroupSettlementRead,
+    GroupSettlementReceiverLink,
     GroupSettlementUpdate,
 )
 from app.schemas.transaction import TransactionRead
-from app.services import balance_service, group_service, settlement_service
+from app.services import (
+    balance_service,
+    group_service,
+    group_summary_service,
+    settlement_service,
+)
 
-router = APIRouter(prefix="/api/groups", tags=["groups"])
+router = APIRouter(
+    prefix="/api/groups", tags=["groups"],
+    dependencies=[Depends(require_module(ModuleId.SPLIT_GROUPS))],
+)
 
 
 @router.get("", response_model=list[GroupRead])
 async def list_groups(
     include_archived: bool = Query(False),
+    q: str | None = Query(None),
+    group_status: Literal['active', 'archived', 'all'] | None = Query(None, alias='status'),
     ctx: WorkspaceContext = Depends(current_workspace),
     session: AsyncSession = Depends(get_async_session),
 ):
     return await group_service.list_groups(
-        session, ctx.workspace.id, ctx.user_id, include_archived=include_archived
+        session, ctx.workspace.id, ctx.user_id, include_archived=include_archived,
+        q=q, status=group_status,
     )
 
 
@@ -188,6 +204,25 @@ async def list_group_transactions(
     return txs
 
 
+@router.get("/{group_id}/summary", response_model=GroupSummary)
+async def get_summary(
+    group_id: uuid.UUID,
+    ctx: WorkspaceContext = Depends(current_workspace),
+    session: AsyncSession = Depends(get_async_session),
+):
+    """Spending aggregates for the whole group.
+
+    Separate from /transactions, which is a capped recent-activity list:
+    totals have to see every split, not the last page of them.
+    """
+    summary = await group_summary_service.compute_summary(
+        session, group_id, ctx.workspace.id, ctx.user_id
+    )
+    if summary is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Group not found")
+    return summary
+
+
 @router.get("/{group_id}/balances", response_model=GroupBalances)
 async def get_balances(
     group_id: uuid.UUID,
@@ -253,6 +288,34 @@ async def update_settlement(
     try:
         settlement = await settlement_service.update_settlement(
             session, group_id, settlement_id, ctx.workspace.id, ctx.user_id, data
+        )
+    except PermissionError as e:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    if settlement is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Settlement not found"
+        )
+    return settlement
+
+
+@router.put(
+    "/{group_id}/settlements/{settlement_id}/receiver-transaction",
+    response_model=GroupSettlementRead,
+)
+async def link_receiver_transaction(
+    group_id: uuid.UUID,
+    settlement_id: uuid.UUID,
+    data: GroupSettlementReceiverLink,
+    ctx: WorkspaceContext = Depends(current_writable_workspace),
+    session: AsyncSession = Depends(get_async_session),
+):
+    """The member being paid links the credit that really arrived, replacing
+    the one the settlement wrote for them."""
+    try:
+        settlement = await settlement_service.link_receiver_transaction(
+            session, group_id, settlement_id, ctx.workspace.id, ctx.user_id, data.transaction_id
         )
     except PermissionError as e:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))

@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { useDisplayLocale, useDateLocale } from '@/hooks/use-display-locale'
+import { useDisplayLocale, useDateLocale, useDisplayLocaleFailed, useDisplayLocaleSettled } from '@/hooks/use-display-locale'
 import { getAccountName, sortAccountsByDisplayName } from '@/lib/account-utils'
-import { useNavigate, useParams } from 'react-router-dom'
+import { Link, useNavigate, useParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
 import {
@@ -33,7 +33,11 @@ import {
   type GroupSettlementPayload,
 } from '@/lib/api'
 import { localDateString } from '@/lib/date-utils'
+import { linkableAmount } from '@/lib/group-paybacks'
+import { extractApiError } from '@/lib/api-errors'
 import { MemberForm } from '@/components/member-form'
+import { SettlementReceiverLinkDialog } from '@/components/settlement-receiver-link-dialog'
+import { Hint } from '@/components/ui/tooltip'
 import { useAuth } from '@/contexts/auth-context'
 import { useWorkspace } from '@/contexts/workspace-context'
 import { Button } from '@/components/ui/button'
@@ -51,7 +55,7 @@ import { CategoryIcon } from '@/components/category-icon'
 import { DatePickerInput } from '@/components/ui/date-picker-input'
 import { PageHeader } from '@/components/page-header'
 import type { GroupMember, GroupSettlement, Transaction } from '@/types'
-import { formatCurrency } from '@/lib/format'
+import { formatAmountInput, formatCurrency, formatPercent, readTypedAmount, roundHalfUp } from '@/lib/format'
 
 function SectionCard({ children }: { children: React.ReactNode }) {
   return (
@@ -94,12 +98,14 @@ function KpiCard({
   icon: Icon,
   tone,
   breakdown,
+  className = '',
 }: {
   label: string
   value: string
   icon: React.ComponentType<{ size?: number; className?: string }>
   tone?: 'positive' | 'negative' | 'neutral'
   breakdown?: KpiBreakdownItem[]
+  className?: string
 }) {
   const [open, setOpen] = useState(false)
   const toneClass =
@@ -110,38 +116,38 @@ function KpiCard({
         : 'text-foreground'
   const hasBreakdown = !!breakdown && breakdown.length > 0
   return (
-    <div className="bg-card rounded-xl border border-border shadow-sm p-3 sm:p-4">
+    <div className={`min-w-0 bg-card rounded-xl border border-border shadow-sm p-3 sm:p-4 ${className}`}>
       <button
         type="button"
-        className={`w-full text-left ${hasBreakdown ? 'cursor-pointer' : 'cursor-default'}`}
+        className={`w-full text-start ${hasBreakdown ? 'cursor-pointer' : 'cursor-default'}`}
         onClick={() => hasBreakdown && setOpen((o) => !o)}
         disabled={!hasBreakdown}
         aria-expanded={open}
       >
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between gap-1">
           <p className="text-[10px] sm:text-xs font-medium text-muted-foreground uppercase tracking-wide">
             {label}
           </p>
-          <div className="flex items-center gap-1 text-muted-foreground">
+          <div className="flex shrink-0 items-center gap-1 text-muted-foreground" aria-hidden="true">
+            <Icon size={14} />
             {hasBreakdown && (
               <ChevronDown
                 size={14}
                 className={`transition-transform ${open ? 'rotate-180' : ''}`}
               />
             )}
-            <Icon size={14} />
           </div>
         </div>
-        <p className={`text-base sm:text-2xl font-bold tabular-nums mt-1 ${toneClass}`}>
+        <p className={`break-words text-base sm:text-2xl font-bold tabular-nums mt-1 ${toneClass}`}>
           {value}
         </p>
       </button>
       {open && hasBreakdown && (
         <ul className="mt-2 pt-2 border-t border-border space-y-1 text-xs text-muted-foreground">
           {breakdown!.map((b, i) => (
-            <li key={i} className="flex justify-between gap-2">
-              <span className="truncate">{b.name}</span>
-              <span className="tabular-nums whitespace-nowrap text-foreground">
+            <li key={i} className="flex flex-col gap-0.5 sm:flex-row sm:justify-between sm:gap-2">
+              <span className="min-w-0 break-words">{b.name}</span>
+              <span className="max-w-full shrink-0 tabular-nums text-foreground [overflow-wrap:anywhere]">
                 {b.amountText}
               </span>
             </li>
@@ -171,15 +177,18 @@ export default function GroupDetailPage() {
 
   // Linked members get a read-only view of the group.
   const isOwner = group?.is_owner ?? false
-  // The member that represents the current viewer (when linked).
+  // The member that represents the current viewer. The server sets
+  // is_self per request: the member linked to the viewer, or the owner's
+  // own unlinked member when the viewer is the owner.
   const viewerMember = useMemo(
-    () => group?.members.find((m) => user && m.linked_user_id === user.id),
-    [group?.members, user],
-  )
-  // The "self" member is the owner-payer of the group's transactions.
-  const ownerMember = useMemo(
     () => group?.members.find((m) => m.is_self),
     [group?.members],
+  )
+  // The owner's member, when the owner is in the group under their account.
+  const ownerUserId = group?.user_id
+  const ownerMember = useMemo(
+    () => group?.members.find((m) => m.linked_user_id === ownerUserId),
+    [group?.members, ownerUserId],
   )
 
   const { data: balances } = useQuery({
@@ -194,9 +203,19 @@ export default function GroupDetailPage() {
     enabled: !!groupId,
   })
 
+  // The recent-activity list stays capped — it feeds the "Recent
+  // transactions" card and nothing else.
   const { data: groupTxs } = useQuery({
     queryKey: ['groups', groupId, 'transactions'],
     queryFn: () => groupsApi.transactions(groupId, 20),
+    enabled: !!groupId,
+  })
+
+  // Totals come from the server so they describe the whole group rather
+  // than whatever happens to be on the first page of the list.
+  const { data: summary, isError: summaryFailed } = useQuery({
+    queryKey: ['groups', groupId, 'summary'],
+    queryFn: () => groupsApi.summary(groupId),
     enabled: !!groupId,
   })
 
@@ -286,6 +305,19 @@ export default function GroupDetailPage() {
   const [settleFrom, setSettleFrom] = useState('')
   const [settleTo, setSettleTo] = useState('')
   const [settleAmount, setSettleAmount] = useState('')
+  // The amount is typed and read in the workspace number format ("12,50" in
+  // pt-BR). The notation is taken when the dialog opens and kept while it
+  // is open, so text is read in the format it was written in; while the
+  // format is still a guess, "1.234" and "1,234" are refused. Settlements
+  // are stored in cents, so a third decimal is refused too.
+  const localeSettled = useDisplayLocaleSettled()
+  const localeFailed = useDisplayLocaleFailed()
+  const [settleNotation, setSettleNotation] = useState({ locale, guessed: true })
+  const settleTyped = settleAmount.trim() === ''
+    ? null
+    : readTypedAmount(settleAmount, settleNotation.locale, settleNotation.guessed)
+  const settleRead = settleTyped !== null && roundHalfUp(settleTyped, 2) === settleTyped ? settleTyped : null
+  const settleUnreadable = settleAmount.trim() !== '' && settleRead === null
   const [settleDate, setSettleDate] = useState(localDateString)
   const [settleNotes, setSettleNotes] = useState('')
   const [settleCurrency, setSettleCurrency] = useState('USD')
@@ -316,13 +348,16 @@ export default function GroupDetailPage() {
     return () => clearTimeout(id)
   }, [settleTxSearch])
 
-  // The payer's debit transactions, searched server-side and capped —
-  // offered when linking an existing transaction instead of creating one.
+  // Transactions to link instead of creating one, searched server-side and
+  // capped: the payer's debits, or the credit that already arrived when the
+  // viewer is the one being paid.
+  const settleAsReceiver =
+    !!group?.is_owner && !!viewerMember && settleTo === viewerMember.id && settleFrom !== viewerMember.id
   const { data: settleTxOptions } = useQuery({
-    queryKey: ['settle-tx-options', settleTxQuery],
+    queryKey: ['settle-tx-options', settleTxQuery, settleAsReceiver],
     queryFn: () =>
       transactionsApi.list({
-        type: 'debit',
+        type: settleAsReceiver ? 'credit' : 'debit',
         q: settleTxQuery || undefined,
         limit: 20,
         sort_by: 'date',
@@ -330,6 +365,10 @@ export default function GroupDetailPage() {
       }),
     enabled: settleOpen && settleTxMode === 'existing',
   })
+  // A credit the group already paid back in full has nothing left to link.
+  const settleTxChoices = (settleTxOptions?.items ?? []).filter(
+    (tx) => linkableAmount(tx) > 0,
+  )
 
   const settlementMutation = useMutation({
     mutationFn: (payload: GroupSettlementPayload) =>
@@ -341,13 +380,13 @@ export default function GroupDetailPage() {
       toast.success(t('splitGroups.settled'))
     },
     onError: (err: unknown) => {
-      const detail =
-        err && typeof err === 'object' && 'response' in err
-          ? (err as { response?: { data?: { detail?: string } } }).response?.data?.detail
-          : undefined
-      toast.error(detail ?? t('common.error'))
+      // The API answers in English; the toast follows the user's language.
+      toast.error(extractApiError(err, t('common.error')))
     },
   })
+
+  // The settlement whose incoming side the viewer, being paid, is linking.
+  const [linkingSettlement, setLinkingSettlement] = useState<GroupSettlement | null>(null)
 
   const deleteSettlementMutation = useMutation({
     mutationFn: (settlementId: string) =>
@@ -364,9 +403,11 @@ export default function GroupDetailPage() {
     amount?: number,
     currency?: string,
   ) => {
+    const notation = { locale, guessed: localeFailed || !localeSettled }
+    setSettleNotation(notation)
     setSettleFrom(from ?? '')
     setSettleTo(to ?? '')
-    setSettleAmount(amount != null ? amount.toFixed(2) : '')
+    setSettleAmount(amount != null ? formatAmountInput(amount, notation.locale, 2, 2) : '')
     setSettleDate(localDateString())
     setSettleNotes('')
     // Use the line's currency when settling a specific debt, falling
@@ -382,19 +423,20 @@ export default function GroupDetailPage() {
   }
 
   const saveSettlement = () => {
-    if (!settleFrom || !settleTo || !settleAmount) return
+    if (!settleFrom || !settleTo || settleRead === null) return
     const payload: GroupSettlementPayload = {
       from_member_id: settleFrom,
       to_member_id: settleTo,
-      amount: parseFloat(settleAmount),
+      amount: settleRead,
       currency: settleCurrency,
       date: settleDate,
       notes: settleNotes.trim() || null,
     }
     if (settleTxMode === 'create' && settleAccountId) {
-      payload.account_id = settleAccountId
+      // The payer's debit, or the credit of the member being paid.
+      payload[settleAsReceiver ? 'receiver_account_id' : 'account_id'] = settleAccountId
     } else if (settleTxMode === 'existing' && settlePickedTx) {
-      payload.transaction_id = settlePickedTx.id
+      payload[settleAsReceiver ? 'receiver_transaction_id' : 'transaction_id'] = settlePickedTx.id
     }
     settlementMutation.mutate(payload)
   }
@@ -411,49 +453,48 @@ export default function GroupDetailPage() {
   // ── KPIs ─────────────────────────────────────────────────────
   const groupCurrency = group?.default_currency ?? 'USD'
 
-  // Sum cross-currency rows in the group's primary terms — using
-  // amount_primary when available, otherwise the native amount. Without
-  // this, EUR rows would silently add as USD (a €100 hotel would count
-  // as $100, throwing off the KPI vs. spending-by-category breakdown).
-  const totalMoved = useMemo(() => {
-    if (!groupTxs) return 0
-    return groupTxs.reduce(
-      (sum, tx) => sum + Number(tx.amount_primary ?? tx.amount),
-      0,
-    )
-  }, [groupTxs])
+  // One flag for everything the summary feeds. Without it the KPI reads
+  // 0 while the request is still in flight, and a failed background
+  // refetch leaves TanStack's cached data in place — so the KPI would say
+  // "—" while the charts below kept drawing the stale numbers.
+  const summaryReady = !!summary && !summaryFailed
+  const totalMoved = Number(summary?.total_moved ?? 0)
 
-  // KPIs roll up across currencies using each line's
+  // Balance lines are already relative to the viewer: a positive amount
+  // means that member owes the viewer, a negative one that the viewer
+  // owes them. KPIs roll up across currencies using each line's
   // amount_in_default_currency (FX-converted server-side). Filtering by
   // a single currency would otherwise hide debts in another currency
   // — e.g. a EUR-only line wouldn't show up for a USD-default group.
-  const owedToViewer = useMemo(() => {
-    if (!balances) return 0
-    if (isOwner) {
-      return balances.lines
-        .filter((l) => l.amount > 0)
-        .reduce((s, l) => s + Number(l.amount_in_default_currency), 0)
-    }
-    if (!viewerMember) return 0
-    return balances.lines
-      .filter((l) => l.member_id === viewerMember.id && l.amount < 0)
-      .reduce((s, l) => s + Math.abs(Number(l.amount_in_default_currency)), 0)
-  }, [balances, isOwner, viewerMember])
+  //
+  // A viewer who is neither the owner nor in the group (a workspace
+  // member) has no member of their own. When the owner isn't a member
+  // either, the lines come back from the owner's side: they are the
+  // owner's debts, so they are shown in the third person and kept out of
+  // the viewer's KPIs.
+  const ownerSideLines = !isOwner && !!balances && !balances.self_member_id
+  const viewerLines = useMemo(
+    () => (balances && !ownerSideLines ? balances.lines : []),
+    [balances, ownerSideLines],
+  )
 
-  const viewerOwes = useMemo(() => {
-    if (!balances) return 0
-    if (isOwner) {
-      return Math.abs(
-        balances.lines
+  const owedToViewer = useMemo(
+    () =>
+      viewerLines
+        .filter((l) => l.amount > 0)
+        .reduce((s, l) => s + Number(l.amount_in_default_currency), 0),
+    [viewerLines],
+  )
+
+  const viewerOwes = useMemo(
+    () =>
+      Math.abs(
+        viewerLines
           .filter((l) => l.amount < 0)
           .reduce((s, l) => s + Number(l.amount_in_default_currency), 0),
-      )
-    }
-    if (!viewerMember) return 0
-    return balances.lines
-      .filter((l) => l.member_id === viewerMember.id && l.amount > 0)
-      .reduce((s, l) => s + Number(l.amount_in_default_currency), 0)
-  }, [balances, isOwner, viewerMember])
+      ),
+    [viewerLines],
+  )
 
   // Per-line breakdown for the two debt KPIs. Each row shows the other
   // party's name and the amount in its native currency — so a EUR line
@@ -465,81 +506,44 @@ export default function GroupDetailPage() {
   }, [group?.members])
 
   const owedToViewerBreakdown = useMemo<KpiBreakdownItem[]>(() => {
-    if (!balances) return []
-    if (isOwner) {
-      return balances.lines
-        .filter((l) => l.amount > 0)
-        .map((l) => ({
-          name: memberNameById.get(l.member_id) ?? '—',
-          amountText: formatCurrency(Number(l.amount), l.currency, locale),
-        }))
-    }
-    if (!viewerMember || !ownerMember) return []
-    return balances.lines
-      .filter((l) => l.member_id === viewerMember.id && l.amount < 0)
+    return viewerLines
+      .filter((l) => l.amount > 0)
       .map((l) => ({
-        name: ownerMember.name,
-        amountText: formatCurrency(Math.abs(Number(l.amount)), l.currency, locale),
-      }))
-  }, [balances, isOwner, viewerMember, ownerMember, memberNameById, locale])
-
-  const viewerOwesBreakdown = useMemo<KpiBreakdownItem[]>(() => {
-    if (!balances) return []
-    if (isOwner) {
-      return balances.lines
-        .filter((l) => l.amount < 0)
-        .map((l) => ({
-          name: memberNameById.get(l.member_id) ?? '—',
-          amountText: formatCurrency(Math.abs(Number(l.amount)), l.currency, locale),
-        }))
-    }
-    if (!viewerMember || !ownerMember) return []
-    return balances.lines
-      .filter((l) => l.member_id === viewerMember.id && l.amount > 0)
-      .map((l) => ({
-        name: ownerMember.name,
+        name: memberNameById.get(l.member_id) ?? '—',
         amountText: formatCurrency(Number(l.amount), l.currency, locale),
       }))
-  }, [balances, isOwner, viewerMember, ownerMember, memberNameById, locale])
+  }, [viewerLines, memberNameById, locale])
+
+  const viewerOwesBreakdown = useMemo<KpiBreakdownItem[]>(() => {
+    return viewerLines
+      .filter((l) => l.amount < 0)
+      .map((l) => ({
+        name: memberNameById.get(l.member_id) ?? '—',
+        amountText: formatCurrency(Math.abs(Number(l.amount)), l.currency, locale),
+      }))
+  }, [viewerLines, memberNameById, locale])
 
   const monthlyData = useMemo(() => {
-    if (!groupTxs || groupTxs.length === 0) return []
-    const byMonth = new Map<string, number>()
-    for (const tx of groupTxs) {
-      const m = tx.date.slice(0, 7)
-      byMonth.set(m, (byMonth.get(m) ?? 0) + Number(tx.amount_primary ?? tx.amount))
-    }
-    return Array.from(byMonth.entries())
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([month, total]) => ({
-        month: new Date(month + '-01').toLocaleString(dateLocale, { month: 'short' }),
-        total: Number(total.toFixed(2)),
-      }))
-  }, [groupTxs, locale, dateLocale])
+    if (!summary) return []
+    return summary.months.map(({ month, total }) => ({
+      // Local date from the parts: new Date('2026-03-01') is UTC midnight,
+      // which lands in February for anyone west of Greenwich.
+      month: new Date(Number(month.slice(0, 4)), Number(month.slice(5, 7)) - 1, 1)
+        .toLocaleString(dateLocale, { month: 'short' }),
+      total: Number(Number(total).toFixed(2)),
+    }))
+  }, [summary, dateLocale])
 
-  // Group spending broken down by category — for the stacked horizontal
-  // bar. We sum debits only (income/credits aren't "spending"). When a
-  // tx has amount_primary we use that so cross-currency rows are
-  // comparable; otherwise fall back to the native amount, which is fine
-  // for single-currency groups.
+  // Shape the server's per-category totals for the stacked bar.
   const categoryBreakdown = useMemo(() => {
-    if (!groupTxs || groupTxs.length === 0) return [] as { id: string; name: string; color: string; total: number }[]
-    const map = new Map<string, { id: string; name: string; color: string; total: number }>()
-    for (const tx of groupTxs) {
-      if (tx.type !== 'debit') continue
-      const id = tx.category?.id ?? 'uncategorized'
-      const name = tx.category?.name ?? t('splitGroups.uncategorized')
-      const color = tx.category?.color ?? '#6B7280'
-      const value = Number(tx.amount_primary ?? tx.amount)
-      const existing = map.get(id)
-      if (existing) {
-        existing.total += value
-      } else {
-        map.set(id, { id, name, color, total: value })
-      }
-    }
-    return Array.from(map.values()).sort((a, b) => b.total - a.total)
-  }, [groupTxs, t])
+    if (!summary) return [] as { id: string; name: string; color: string; total: number }[]
+    return summary.categories.map((c) => ({
+      id: c.category_id ?? 'uncategorized',
+      name: c.name ?? t('splitGroups.uncategorized'),
+      color: c.color ?? '#6B7280',
+      total: Number(c.total),
+    }))
+  }, [summary, t])
 
   const categoryBreakdownTotal = useMemo(
     () => categoryBreakdown.reduce((s, c) => s + c.total, 0),
@@ -562,17 +566,25 @@ export default function GroupDetailPage() {
   return (
     <div className="space-y-4">
       <PageHeader
-        section={t('splitGroups.section')}
+        section={
+          <>
+            <span className="hidden sm:inline">{t('splitGroups.section')}</span>
+            <Link to="/groups" className="inline-flex min-h-10 items-center gap-1.5 text-sm hover:text-foreground sm:hidden">
+              <ArrowLeft size={14} className="rtl:rotate-180" />
+              {t('splitGroups.title')}
+            </Link>
+          </>
+        }
         title={group.name}
         action={
-          <div className="flex items-center gap-2">
+          <div className={`flex items-center gap-2 ${isOwner ? 'max-sm:hidden' : ''}`}>
             {!isOwner && (
               <span className="text-xs bg-muted text-muted-foreground px-2 py-1 rounded-full">
                 {t('splitGroups.sharedWithYou')}
               </span>
             )}
-            <Button variant="outline" onClick={() => navigate('/groups')}>
-              <ArrowLeft size={14} className="mr-1" />
+            <Button variant="outline" className="hidden sm:inline-flex" onClick={() => navigate('/groups')}>
+              <ArrowLeft size={14} className="me-1" />
               {t('common.back')}
             </Button>
           </div>
@@ -580,11 +592,12 @@ export default function GroupDetailPage() {
       />
 
       {/* KPI row */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-4">
+      <div className="grid grid-cols-2 items-start gap-3 sm:grid-cols-3 sm:items-stretch sm:gap-4">
         <KpiCard
           label={t('splitGroups.kpiTotalMoved')}
-          value={formatCurrency(totalMoved, groupCurrency, locale)}
+          value={summaryReady ? formatCurrency(totalMoved, groupCurrency, locale) : '—'}
           icon={Wallet}
+          className="col-span-2 sm:col-span-1"
         />
         <KpiCard
           label={t(isOwner ? 'splitGroups.kpiOwedToYou' : 'splitGroups.kpiOwedToYouAsMember')}
@@ -603,7 +616,7 @@ export default function GroupDetailPage() {
       </div>
 
       {/* Spending trend (compact) */}
-      {monthlyData.length > 1 && (
+      {summaryReady && monthlyData.length > 1 && (
         <SectionCard>
           <SectionHeader
             title={t('splitGroups.spendingTrend')}
@@ -637,7 +650,7 @@ export default function GroupDetailPage() {
 
       {/* Category distribution — single horizontal stacked bar split
           by category, with a legend showing absolute and % per slice. */}
-      {categoryBreakdownTotal > 0 && (
+      {summaryReady && categoryBreakdownTotal > 0 && (
         <SectionCard>
           <SectionHeader
             title={t('splitGroups.byCategory')}
@@ -651,7 +664,7 @@ export default function GroupDetailPage() {
                   <div
                     key={c.id}
                     style={{ width: `${pct}%`, backgroundColor: c.color }}
-                    title={`${c.name} · ${formatCurrency(c.total, groupCurrency, locale)} (${pct.toFixed(1)}%)`}
+                    title={`${c.name} · ${formatCurrency(c.total, groupCurrency, locale)} (${formatPercent(pct, locale, { digits: 1 })})`}
                   />
                 )
               })}
@@ -669,7 +682,7 @@ export default function GroupDetailPage() {
                       <span className="truncate">{c.name}</span>
                     </span>
                     <span className="tabular-nums whitespace-nowrap text-muted-foreground">
-                      {formatCurrency(c.total, groupCurrency, locale)} · {pct.toFixed(0)}%
+                      {formatCurrency(c.total, groupCurrency, locale)} · {formatPercent(pct, locale, { digits: 0 })}
                     </span>
                   </li>
                 )
@@ -701,31 +714,25 @@ export default function GroupDetailPage() {
         ) : (
           <ul className="divide-y divide-border">
             {group.members.map((member) => (
-              <li key={member.id} className="flex items-center justify-between px-4 py-3">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <span className="text-sm font-medium">{member.name}</span>
-                    {/* "(you)" only marks the actual viewer. is_self
-                        identifies the group owner/payer; for non-owner
-                        viewers we show that as "(owner)" instead so
-                        the badge isn't misleading. */}
+              <li key={member.id} className="flex items-center justify-between gap-2 px-4 py-3">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="min-w-0 break-words text-sm font-medium">{member.name}</span>
+                    {/* "(you)" marks the viewer; a linked viewer sees
+                        the owner's member as "(owner)". */}
                     {viewerMember?.id === member.id ? (
                       <span className="text-xs bg-primary/10 text-primary px-2 py-0.5 rounded-full">
                         {t('splitGroups.you')}
                       </span>
-                    ) : member.is_self && isOwner ? (
-                      <span className="text-xs bg-primary/10 text-primary px-2 py-0.5 rounded-full">
-                        {t('splitGroups.you')}
-                      </span>
-                    ) : member.is_self ? (
+                    ) : ownerMember?.id === member.id ? (
                       <span className="text-xs bg-muted text-muted-foreground px-2 py-0.5 rounded-full">
                         {t('splitGroups.ownerBadge')}
                       </span>
                     ) : null}
                   </div>
                   {member.email && (
-                    <p className="text-xs text-muted-foreground inline-flex items-center gap-1">
-                      {member.linked_user_id && <Link2 size={10} />}
+                    <p className="break-all text-xs text-muted-foreground">
+                      {member.linked_user_id && <Link2 size={10} className="me-1 inline" aria-hidden />}
                       {member.email}
                     </p>
                   )}
@@ -750,32 +757,25 @@ export default function GroupDetailPage() {
         {balances && balances.lines.length > 0 ? (
           <ul className="divide-y divide-border">
             {balances.lines.map((line, idx) => {
+              // Each line is the viewer's balance with one other member:
+              // positive = they owe the viewer, negative = the viewer owes them.
+              // Owner-side lines (see ownerSideLines) are the owner's instead.
               const positive = line.amount > 0
-              // Reframe the line per viewer:
-              //   - Owner sees "X owes you" / "you owe X" (their direct relationship).
-              //   - A linked member sees their own line as "you owe / owes you {owner}",
-              //     and other lines as "{name} owes / is owed by {owner}".
-              const ownerName = ownerMember?.name ?? '—'
               const otherName = memberName_(line.member_id)
-              const isViewerLine = viewerMember?.id === line.member_id
-              const label = isOwner
+              const label = ownerSideLines
                 ? positive
+                  ? t('splitGroups.owesGroupOwner', { name: otherName })
+                  : t('splitGroups.groupOwnerOwes', { name: otherName })
+                : positive
                   ? t('splitGroups.owesYou', { name: otherName })
                   : t('splitGroups.youOwe', { name: otherName })
-                : isViewerLine
-                  ? positive
-                    ? t('splitGroups.youOwe', { name: ownerName })
-                    : t('splitGroups.ownerOwesYou', { name: ownerName })
-                  : positive
-                    ? t('splitGroups.thirdPartyOwes', { name: otherName, owner: ownerName })
-                    : t('splitGroups.thirdPartyOwed', { name: otherName, owner: ownerName })
               return (
                 <li
                   key={`${line.member_id}-${line.currency}-${idx}`}
-                  className="flex items-center justify-between px-4 py-3"
+                  className="flex flex-col items-start gap-2 px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
                 >
-                  <div className="text-sm">{label}</div>
-                  <div className="flex items-center gap-3">
+                  <div className="min-w-0 break-words text-sm">{label}</div>
+                  <div className="flex w-full flex-wrap items-center justify-between gap-2 sm:w-auto sm:shrink-0 sm:justify-end">
                     <span
                       className={`text-sm font-semibold tabular-nums ${
                         positive ? 'text-emerald-600' : 'text-rose-500'
@@ -786,9 +786,9 @@ export default function GroupDetailPage() {
                     {(() => {
                       // Show "Acertar" if the viewer can act on this line:
                       // - Owner can act on any line
-                      // - Linked member can only act on their own debt line
-                      //   (positive amount = they owe the owner)
-                      const canActLinked = !isOwner && isViewerLine && positive
+                      // - Linked member can only pay what they owe
+                      //   (negative amount = they owe that member)
+                      const canActLinked = !isOwner && !ownerSideLines && !positive
                       if (!isOwner && !canActLinked) return null
                       if (!canWrite) return null
                       return (
@@ -798,10 +798,10 @@ export default function GroupDetailPage() {
                           onClick={() => {
                             if (!balances.self_member_id) return
                             if (positive) {
-                              // Member owes the owner → from = member, to = owner
+                              // Member owes the viewer → from = member, to = viewer
                               openSettleUp(line.member_id, balances.self_member_id, Math.abs(line.amount), line.currency)
                             } else {
-                              // Owner owes the member → from = owner, to = member
+                              // Viewer owes the member → from = viewer, to = member
                               openSettleUp(balances.self_member_id, line.member_id, Math.abs(line.amount), line.currency)
                             }
                           }}
@@ -877,7 +877,7 @@ export default function GroupDetailPage() {
                   </p>
                 </div>
                 <span
-                  className={`text-sm font-semibold tabular-nums ml-3 ${
+                  className={`text-sm font-semibold tabular-nums ms-3 ${
                     tx.type === 'debit' ? 'text-rose-500' : 'text-emerald-600'
                   }`}
                 >
@@ -909,9 +909,9 @@ export default function GroupDetailPage() {
         {settlements && settlements.length > 0 ? (
           <ul className="divide-y divide-border">
             {settlements.map((s: GroupSettlement) => (
-              <li key={s.id} className="flex items-center justify-between px-4 py-3">
+              <li key={s.id} className="flex flex-col items-start gap-2 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
                 <div className="flex-1 min-w-0">
-                  <div className="text-sm flex items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5 text-sm">
                     <span className="font-medium">{memberName_(s.from_member_id)}</span>
                     <ArrowRight size={12} className="text-muted-foreground" />
                     <span className="font-medium">{memberName_(s.to_member_id)}</span>
@@ -921,10 +921,22 @@ export default function GroupDetailPage() {
                     {s.notes ? ` · ${s.notes}` : ''}
                   </p>
                 </div>
-                <div className="flex items-center gap-3">
+                <div className="flex w-full flex-wrap items-center justify-between gap-2 sm:w-auto sm:shrink-0 sm:justify-end">
                   <span className="text-sm font-semibold tabular-nums">
                     {formatCurrency(s.amount, s.currency, locale)}
                   </span>
+                  {canWrite && viewerMember && s.to_member_id === viewerMember.id && (
+                    <Hint label={t('splitGroups.linkReceived')}>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => setLinkingSettlement(s)}
+                        aria-label={t('splitGroups.linkReceived')}
+                      >
+                        <Link2 size={14} />
+                      </Button>
+                    </Hint>
+                  )}
                   {isOwner && canWrite && (
                     <Button
                       variant="ghost"
@@ -947,6 +959,12 @@ export default function GroupDetailPage() {
         )}
       </SectionCard>
       </div>
+
+      <SettlementReceiverLinkDialog
+        groupId={groupId}
+        settlement={linkingSettlement}
+        onClose={() => setLinkingSettlement(null)}
+      />
 
       {/* Member dialog */}
       <Dialog open={memberDialogOpen} onOpenChange={setMemberDialogOpen}>
@@ -973,7 +991,7 @@ export default function GroupDetailPage() {
                 onClick={() => deleteMemberMutation.mutate(editingMember.id)}
                 disabled={deleteMemberMutation.isPending}
               >
-                <Trash2 size={14} className="mr-1" />
+                <Trash2 size={14} className="me-1" />
                 {t('common.delete')}
               </Button>
             )}
@@ -999,13 +1017,14 @@ export default function GroupDetailPage() {
             <DialogTitle>{t('splitGroups.recordSettlement')}</DialogTitle>
           </DialogHeader>
           {(() => {
-            const myMemberId = viewerMember?.id ?? (isOwner ? ownerMember?.id : null)
+            const myMemberId = viewerMember?.id ?? null
             const viewerIsPayer = !!myMemberId && settleFrom === myMemberId
             return (
           <div className="space-y-4 min-w-0">
             <div className="space-y-2">
-              <Label>{t('splitGroups.from')}</Label>
+              <Label htmlFor="settlement-from">{t('splitGroups.from')}</Label>
               <select
+                id="settlement-from"
                 className="w-full border border-border rounded-md px-3 py-2 text-sm bg-card"
                 value={settleFrom}
                 onChange={(e) => {
@@ -1027,11 +1046,17 @@ export default function GroupDetailPage() {
               </select>
             </div>
             <div className="space-y-2">
-              <Label>{t('splitGroups.to')}</Label>
+              <Label htmlFor="settlement-to">{t('splitGroups.to')}</Label>
               <select
+                id="settlement-to"
                 className="w-full border border-border rounded-md px-3 py-2 text-sm bg-card"
                 value={settleTo}
-                onChange={(e) => setSettleTo(e.target.value)}
+                onChange={(e) => {
+                  setSettleTo(e.target.value)
+                  setSettleTxMode('none')
+                  setSettlePickedTx(null)
+                  setSettleTxSearch('')
+                }}
               >
                 <option value="">{t('splitGroups.selectMember')}</option>
                 {group.members.map((m) => (
@@ -1046,10 +1071,11 @@ export default function GroupDetailPage() {
                 will back this settlement. When linking an existing
                 transaction, the amount/currency/date below mirror that
                 transaction and lock so the two records can't disagree. */}
-            {viewerIsPayer && (
+            {(viewerIsPayer || settleAsReceiver) && (
                 <div className="space-y-2">
-                  <Label>{t('splitGroups.txAction')}</Label>
+                  <Label htmlFor="settlement-transaction">{t('splitGroups.txAction')}</Label>
                   <select
+                    id="settlement-transaction"
                     className="w-full border border-border rounded-md px-3 py-2 text-sm bg-card"
                     value={settleTxMode}
                     onChange={(e) => {
@@ -1066,19 +1092,24 @@ export default function GroupDetailPage() {
                   {settleTxMode === 'create' && (
                     <div className="space-y-1">
                       <select
+                        aria-label={t('splitGroups.selectAccount')}
                         className="w-full border border-border rounded-md px-3 py-2 text-sm bg-card"
                         value={settleAccountId}
                         onChange={(e) => setSettleAccountId(e.target.value)}
                       >
                         <option value="">{t('splitGroups.selectAccount')}</option>
-                        {sortAccountsByDisplayName(accountsList ?? []).map((a) => (
+                        {sortAccountsByDisplayName(
+                          // The credit lands on the receiver's own account;
+                          // a shared workspace also lists other members'.
+                          (accountsList ?? []).filter((a) => !settleAsReceiver || a.user_id === user?.id),
+                        ).map((a) => (
                           <option key={a.id} value={a.id}>
                             {getAccountName(a)}
                           </option>
                         ))}
                       </select>
                       <p className="text-xs text-muted-foreground">
-                        {t('splitGroups.affectAccountHint')}
+                        {t(settleAsReceiver ? 'splitGroups.affectAccountHintReceiver' : 'splitGroups.affectAccountHint')}
                       </p>
                     </div>
                   )}
@@ -1091,13 +1122,14 @@ export default function GroupDetailPage() {
                         placeholder={t('splitGroups.searchTransaction')}
                       />
                       <div className="max-h-44 overflow-y-auto rounded-md border border-border divide-y divide-border">
-                        {(settleTxOptions?.items ?? []).length === 0 ? (
+                        {settleTxChoices.length === 0 ? (
                           <p className="text-xs text-muted-foreground px-3 py-4 text-center">
                             {t('splitGroups.noTransactions')}
                           </p>
                         ) : (
-                          (settleTxOptions?.items ?? []).map((tx) => {
+                          settleTxChoices.map((tx) => {
                             const picked = settlePickedTx?.id === tx.id
+                            const linkable = linkableAmount(tx)
                             return (
                               <button
                                 key={tx.id}
@@ -1106,12 +1138,13 @@ export default function GroupDetailPage() {
                                   // Picking an existing transaction *as* the
                                   // settlement: align amount, currency and
                                   // date so the two records can't disagree.
+                                  // Only what paybacks leave is still free.
                                   setSettlePickedTx(tx)
-                                  setSettleAmount(Number(tx.amount).toFixed(2))
+                                  setSettleAmount(formatAmountInput(linkable, settleNotation.locale, 2, 2))
                                   setSettleCurrency(tx.currency)
                                   setSettleDate(tx.date)
                                 }}
-                                className={`w-full text-left px-3 py-2 text-sm flex items-center justify-between gap-3 ${
+                                className={`w-full text-start px-3 py-2 text-sm flex items-center justify-between gap-3 ${
                                   picked ? 'bg-primary/10' : 'hover:bg-muted/50'
                                 }`}
                               >
@@ -1120,13 +1153,21 @@ export default function GroupDetailPage() {
                                   {tx.description}
                                 </span>
                                 <span className="shrink-0 tabular-nums text-muted-foreground">
-                                  {tx.amount} {tx.currency}
+                                  {linkable === Number(tx.amount)
+                                    ? tx.amount
+                                    : `${linkable} / ${tx.amount}`}{' '}
+                                  {tx.currency}
                                 </span>
                               </button>
                             )
                           })
                         )}
                       </div>
+                      {settleAsReceiver && (
+                        <p className="text-xs text-muted-foreground">
+                          {t('splitGroups.linkableHint')}
+                        </p>
+                      )}
                       {settlePickedTx && (
                         <p className="text-xs text-muted-foreground truncate">
                           {t('splitGroups.selectedTransaction')}: {settlePickedTx.date} ·{' '}
@@ -1141,12 +1182,20 @@ export default function GroupDetailPage() {
               <div className="space-y-2 col-span-2">
                 <Label>{t('splitGroups.amount')}</Label>
                 <Input
-                  type="number"
-                  step="0.01"
+                  inputMode="decimal"
                   value={settleAmount}
                   onChange={(e) => setSettleAmount(e.target.value)}
-                  disabled={settleTxMode === 'existing'}
+                  aria-label={t('splitGroups.amount')}
+                  aria-invalid={settleUnreadable || undefined}
+                  aria-describedby={settleUnreadable ? 'settle-amount-error' : undefined}
+                  // One transfer can pay back for several people.
+                  disabled={settleTxMode === 'existing' && !settleAsReceiver}
                 />
+                {settleUnreadable && (
+                  <p id="settle-amount-error" role="alert" className="text-xs text-destructive">
+                    {t('common.invalidAmount', { example: formatAmountInput(1234.56, settleNotation.locale, 2, 2) })}
+                  </p>
+                )}
               </div>
               <div className="space-y-2">
                 <Label>{t('splitGroups.currency')}</Label>
@@ -1189,7 +1238,7 @@ export default function GroupDetailPage() {
                 !settleFrom ||
                 !settleTo ||
                 settleFrom === settleTo ||
-                !settleAmount ||
+                settleRead === null ||
                 (settleTxMode === 'create' && !settleAccountId) ||
                 (settleTxMode === 'existing' && !settlePickedTx) ||
                 settlementMutation.isPending

@@ -26,13 +26,11 @@ from app.agents.providers.base import (
     Usage,
 )
 from app.agents.providers.openai import (
+    OpenAIProvider,
     _serialize_messages as openai_serialize,
     _serialize_tools as openai_tools,
     normalize_openai_base_url,
 )
-
-
-pytestmark = pytest.mark.asyncio
 
 
 def test_registry_lists_all_four_providers():
@@ -55,6 +53,20 @@ def test_registry_build_openai_compat_requires_base_url():
 def test_openai_serialization_basic_message():
     out = openai_serialize([ChatMessage(role="user", content="hi")])
     assert out == [{"role": "user", "content": "hi"}]
+
+
+def test_openai_serialization_folds_leading_system_messages():
+    out = openai_serialize([
+        ChatMessage(role="system", content="guardrail"),
+        ChatMessage(role="system", content="identity"),
+        ChatMessage(role="user", content="hi"),
+        ChatMessage(role="assistant", content="hello"),
+    ])
+    assert out == [
+        {"role": "system", "content": "guardrail\n\nidentity"},
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "hello"},
+    ]
 
 
 def test_openai_serialization_assistant_with_tool_calls():
@@ -123,6 +135,7 @@ def test_anthropic_tool_result_block():
     ("http://lmstudio:1234/v1/", "http://lmstudio:1234/v1"),
     ("https://api.openai.com/v1", "https://api.openai.com/v1"),
     ("https://api.groq.com/openai/v1", "https://api.groq.com/openai/v1"),
+    ("https://generativelanguage.googleapis.com/v1beta/openai/", "https://generativelanguage.googleapis.com/v1beta/openai"),
     ("https://api.example.com/v2", "https://api.example.com/v2"),
     ("https://api.example.com/beta", "https://api.example.com/beta"),
     ("https://api.example.com/", "https://api.example.com/v1"),
@@ -236,3 +249,58 @@ async def test_chat_helper_aggregates_text_and_tool_calls():
     assert len(res.tool_calls) == 1
     assert res.tool_calls[0].name == "list_accounts"
     assert res.tool_calls[0].arguments == {"x": 1}
+
+
+# --- Outbound request headers ----------------------------------------------
+#
+# A few OpenAI-compatible backends identify the client by user agent and
+# route on a per-conversation session id. These tests pin the wire headers
+# so the client keeps sending both.
+
+
+def test_openai_headers_identify_securo_and_omit_session_by_default():
+    provider = OpenAIProvider(api_key="k")
+    h = provider._headers()
+    assert h["Content-Type"] == "application/json"
+    assert h["Authorization"] == "Bearer k"
+    # The client identifies as securo; the version suffix is present when
+    # the distribution metadata is available and the bare name otherwise.
+    ua = h["User-Agent"]
+    assert ua == "securo" or ua.startswith("securo/")
+    assert "x-opencode-session" not in h
+
+
+def test_openai_headers_carry_conversation_session_when_set():
+    provider = OpenAIProvider(api_key="k")
+    provider.session_id = "conv-42"
+    h = provider._headers()
+    assert h["x-opencode-session"] == "conv-42"
+
+
+def test_openai_user_agent_carries_the_running_version(monkeypatch):
+    import app.agents.providers.openai as mod
+
+    monkeypatch.setattr(mod, "securo_version", lambda: "1.2.3")
+    assert mod._app_user_agent() == "securo/1.2.3"
+
+
+def test_openai_user_agent_falls_back_without_a_version(monkeypatch):
+    import app.agents.providers.openai as mod
+
+    monkeypatch.setattr(mod, "securo_version", lambda: None)
+    assert mod._app_user_agent() == "securo"
+
+
+def test_securo_version_reads_pyproject_without_package_metadata(monkeypatch):
+    # The Docker image doesn't install the project as a package.
+    import tomllib
+    from pathlib import Path
+
+    import app.core.app_version as mod
+
+    def _missing(*args, **kwargs):
+        raise mod.PackageNotFoundError("securo-backend")
+
+    monkeypatch.setattr(mod, "package_version", _missing)
+    pyproject = Path(mod.__file__).resolve().parents[2] / "pyproject.toml"
+    assert mod.securo_version() == tomllib.loads(pyproject.read_text())["project"]["version"]

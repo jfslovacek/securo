@@ -1,16 +1,28 @@
 import asyncio
 import logging
+import uuid
 from datetime import date, timedelta
 from decimal import Decimal
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine, async_sessionmaker
 
+from app.core.app_clock import (
+    app_today,
+    get_timezone,
+    get_workspace_timezone,
+    today_in,
+    use_resolved_timezone,
+    use_timezone,
+)
 from app.worker import celery_app
 from app.core.config import get_settings
+from app.core.money import MoneyOutOfRange, bounded_asset_value
+from app.core.row_security import workspace_makers
 from app.models.asset import Asset
 from app.models.asset_value import AssetValue
-from app.services.asset_service import refresh_all_market_prices
+from app.services.asset_service import held_on, is_sold, refresh_all_market_prices
+from app.services.workspace_status_service import hold_active, in_active_workspace
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +49,8 @@ def _next_due_date(last_date: date, frequency: str) -> date:
         day = min(last_date.day, 28)  # safe for all months
         return date(year, month, day)
     elif frequency == "yearly":
-        return date(last_date.year + 1, last_date.month, last_date.day)
+        day = min(last_date.day, 28) if last_date.month == 2 else last_date.day
+        return date(last_date.year + 1, last_date.month, day)
     return last_date + timedelta(days=1)
 
 
@@ -45,29 +58,64 @@ async def _apply_growth_rules() -> int:
     """Apply growth rules for all assets that have valuation_method='growth_rule'."""
     engine, session_maker = _make_session_maker()
     try:
-        today = date.today()
-        total = 0
+        return sum([
+            await _apply_growth_rules_in(maker) for maker in await workspace_makers(session_maker)
+        ])
+    finally:
+        await engine.dispose()
 
-        async with session_maker() as session:
-            result = await session.execute(
-                select(Asset).where(
-                    Asset.valuation_method == "growth_rule",
-                    Asset.growth_type.isnot(None),
-                    Asset.growth_rate.isnot(None),
-                    Asset.growth_frequency.isnot(None),
-                    Asset.is_archived == False,
-                    Asset.sell_date.is_(None),
-                )
+
+async def _apply_growth_rules_in(session_maker) -> int:
+    total = 0
+
+    async with session_maker() as session:
+        operation_timezone = await get_timezone(session, fresh=True)
+        result = await session.execute(
+            select(Asset).where(
+                Asset.valuation_method == "growth_rule",
+                Asset.growth_type.isnot(None),
+                Asset.growth_rate.isnot(None),
+                Asset.growth_frequency.isnot(None),
+                Asset.is_archived == False,
+                # A sale dated in the future keeps the asset held, and growing,
+                # until that day in its workspace's calendar. Two days of slack
+                # cover a workspace up to two calendar days behind the
+                # application's clock (UTC+14 against UTC-11), as the price
+                # sweep allows; the exact check is per workspace below.
+                held_on(app_today() - timedelta(days=2)),
+                in_active_workspace(Asset.workspace_id),
             )
-            assets = list(result.scalars().all())
+        )
+        assets = list(result.scalars().all())
 
+    # Each workspace keeps its own calendar, so "today" is resolved per
+    # workspace and remembered for the rest of this run.
+    todays: dict[uuid.UUID, date] = {}
+    with use_resolved_timezone(operation_timezone):
         for asset in assets:
             try:
                 async with session_maker() as session:
-                    # Get latest value
+                    # The selection above ran before this session opened: an
+                    # administrator may have suspended the workspace since,
+                    # and nothing is written into it (ADR 0052). Held active
+                    # until this asset's commit, so a suspension waits for it.
+                    if asset.workspace_id is not None and not await hold_active(
+                        session, [asset.workspace_id]
+                    ):
+                        continue
+                    if asset.workspace_id not in todays:
+                        todays[asset.workspace_id] = today_in(
+                            await get_workspace_timezone(session, asset.workspace_id)
+                        )
+                    today = todays[asset.workspace_id]
+                    if is_sold(asset, today):
+                        continue
+                    # Latest value as of the workspace's today: a valuation
+                    # typed ahead of time has not happened yet and must not
+                    # hold the rule back until its day (ADR 0009).
                     val_result = await session.execute(
                         select(AssetValue)
-                        .where(AssetValue.asset_id == asset.id)
+                        .where(AssetValue.asset_id == asset.id, AssetValue.date <= today)
                         .order_by(AssetValue.date.desc(), AssetValue.id.desc())
                         .limit(1)
                     )
@@ -79,14 +127,21 @@ async def _apply_growth_rules() -> int:
                     if asset.growth_start_date and today < asset.growth_start_date:
                         continue
 
-                    # Generate all missed periods in a loop
+                    # Generate all missed periods in a loop. A value recorded
+                    # before the growth start accrues nothing until that date,
+                    # matching the backfill in _generate_growth_values.
                     current_date = latest.date
+                    if asset.growth_start_date and current_date < asset.growth_start_date:
+                        current_date = asset.growth_start_date
                     current_amount = float(latest.amount)
                     created = 0
 
                     while True:
                         next_due = _next_due_date(current_date, asset.growth_frequency)
                         if next_due > today:
+                            break
+                        # Nothing accrues on or after the sale day.
+                        if asset.sell_date is not None and next_due >= asset.sell_date:
                             break
 
                         if asset.growth_type == "percentage":
@@ -96,9 +151,22 @@ async def _apply_growth_rules() -> int:
                         else:
                             break
 
+                        try:
+                            amount = bounded_asset_value(Decimal(str(round(current_amount, 6))))
+                        except MoneyOutOfRange as exc:
+                            # The rule outgrew the column: keep the values that
+                            # fit and stop here instead of failing the write at
+                            # flush and retrying the same growth every run
+                            # (issue #642).
+                            logger.warning(
+                                "Growth rule for asset %s stops at %s: %s",
+                                asset.id, next_due, exc,
+                            )
+                            break
+
                         new_value = AssetValue(
                             asset_id=asset.id,
-                            amount=Decimal(str(round(current_amount, 6))),
+                            amount=amount,
                             date=next_due,
                             source="rule",
                         )
@@ -120,8 +188,6 @@ async def _apply_growth_rules() -> int:
             except Exception:
                 logger.exception("Failed to apply growth rule for asset %s", asset.id)
 
-    finally:
-        await engine.dispose()
     return total
 
 
@@ -141,8 +207,17 @@ async def _refresh_market_prices() -> dict[str, int]:
     """
     engine, session_maker = _make_session_maker()
     try:
-        async with session_maker() as session:
-            return await refresh_all_market_prices(session)
+        total: dict[str, int] = {}
+        for maker in await workspace_makers(session_maker):
+            async with maker() as session, use_timezone(session, fresh=True):
+                done = await refresh_all_market_prices(session)
+            # A rate limit does not end the sweep: the workspaces after this
+            # one still get every close already in the shared cache, and the
+            # cooldown and the call throttle keep them from asking Yahoo for
+            # the rest while it refuses.
+            for key, count in done.items():
+                total[key] = total.get(key, 0) + count
+        return total
     finally:
         await engine.dispose()
 

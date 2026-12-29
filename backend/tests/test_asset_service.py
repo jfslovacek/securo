@@ -1,24 +1,29 @@
 import uuid
 from datetime import date, timedelta
 from decimal import Decimal
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import pytest_asyncio
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.asset import Asset
+from app.models.asset_transaction import AssetTransaction
 from app.models.asset_value import AssetValue
 from app.models.fx_rate import FxRate
 from app.models.user import User
 from app.schemas.asset import AssetCreate, AssetUpdate, AssetValueCreate
 from app.services import asset_service
 from app.services.asset_service import (
+    SplitRecord,
     TxRecord,
     ValueRecord,
     _compute_current_value,
     _generate_growth_values,
     _next_due_date,
     build_market_value_series,
+    estimate_gross_value_series,
     get_portfolio_trend,
 )
 
@@ -43,6 +48,36 @@ def test_build_market_value_series_reflects_quantity_over_time():
     assert round(out[date(2026, 5, 15)]) == round(250 * 46.43)    # 250 units at the carried price
     assert round(out[date(2026, 5, 17)]) == round(250 * 45.47)    # after → 250 units
     assert round(out[date(2026, 6, 11)]) == round(250 * 41.65)
+
+
+def test_estimate_gross_value_series_interpolates_legacy_net_rows():
+    start = date(2026, 5, 25)
+    records = [
+        (start, Decimal("100"), Decimal("100")),
+        (start + timedelta(days=1), Decimal("105"), None),
+        (start + timedelta(days=2), Decimal("110"), Decimal("112")),
+    ]
+    assert estimate_gross_value_series(records) == [
+        (start, 100.0),
+        (start + timedelta(days=1), 106.0),
+        (start + timedelta(days=2), 112.0),
+    ]
+
+
+def test_estimate_gross_value_series_resets_after_withdrawal():
+    start = date(2026, 5, 25)
+    records = [
+        (start, Decimal("100"), Decimal("100")),
+        (start + timedelta(days=1), Decimal("110"), None),
+        (start + timedelta(days=2), Decimal("50"), None),
+        (start + timedelta(days=3), Decimal("55"), Decimal("56")),
+    ]
+    assert estimate_gross_value_series(records) == [
+        (start, 100.0),
+        (start + timedelta(days=1), 110.0),
+        (start + timedelta(days=2), 50.0),
+        (start + timedelta(days=3), 56.0),
+    ]
 
 
 def test_build_market_value_series_handles_sell_and_missing_price():
@@ -92,6 +127,70 @@ def test_build_market_value_series_no_ledger_keeps_amounts():
     out = dict(build_market_value_series(rows, []))
     assert out[date(2026, 1, 1)] == 500.0
     assert out[date(2026, 2, 1)] == 600.0
+
+
+# Stored prices are never adjusted for a split (issue #944): they are what the
+# market quoted that day, ~500 before a 1 → 100 split and ~5 after it. The
+# series has to line up the quantity change with that price change.
+
+
+def test_build_market_value_series_split_keeps_value_with_unadjusted_prices():
+    rows: list[ValueRecord] = [
+        (date(2026, 10, 26), Decimal("5000"), Decimal("500")),
+        (date(2026, 10, 27), Decimal("5000"), Decimal("5")),     # first quote at the new price
+        (date(2026, 10, 28), Decimal("5050"), Decimal("5.05")),
+    ]
+    txs: list[TxRecord] = [(date(2026, 1, 5), "buy", Decimal("10"), Decimal("480"))]
+    splits: list[SplitRecord] = [(date(2026, 10, 27), 1, 100, False)]
+    out = dict(build_market_value_series(rows, txs, splits))
+    assert out[date(2026, 10, 26)] == 5000.0                  # 10 × 500
+    assert out[date(2026, 10, 27)] == 5000.0                  # 1,000 × 5: no drop at the split
+    assert out[date(2026, 10, 28)] == pytest.approx(5050.0)   # 1,000 × 5.05
+
+
+def test_build_market_value_series_split_converts_the_carried_price():
+    """No price is stored on the split day, so the one carried from before it is
+    per pre-split unit. Left as is, it would be multiplied by the new quantity."""
+    rows: list[ValueRecord] = [
+        (date(2026, 10, 26), Decimal("5000"), Decimal("500")),
+        (date(2026, 10, 28), Decimal("5100"), Decimal("5.1")),
+    ]
+    txs: list[TxRecord] = [(date(2026, 1, 5), "buy", Decimal("10"), Decimal("480"))]
+    splits: list[SplitRecord] = [(date(2026, 10, 27), 1, 100, False)]
+    out = dict(build_market_value_series(rows, txs, splits))
+    assert out[date(2026, 10, 27)] == 5000.0                  # 1,000 × (500 ÷ 100), not 1,000 × 500
+    assert out[date(2026, 10, 28)] == pytest.approx(5100.0)
+
+
+def test_build_market_value_series_split_before_any_market_price():
+    """A holding added today with old buys has no stored price before today, so the
+    points before it are valued at trade prices, which a split has to convert too."""
+    rows: list[ValueRecord] = [(date(2026, 10, 29), Decimal("5000"), Decimal("5"))]
+    txs: list[TxRecord] = [(date(2026, 6, 15), "buy", Decimal("10"), Decimal("480"))]
+    splits: list[SplitRecord] = [(date(2026, 10, 27), 1, 100, False)]
+    out = dict(build_market_value_series(rows, txs, splits))
+    assert out[date(2026, 6, 15)] == 4800.0                   # 10 × 480
+    assert out[date(2026, 10, 27)] == pytest.approx(4800.0)   # 1,000 × 4.80, not 1,000 × 480
+    assert out[date(2026, 10, 29)] == 5000.0                  # 1,000 × 5
+
+
+def test_build_market_value_series_split_lands_before_the_trades_of_its_day():
+    rows: list[ValueRecord] = [(date(2026, 10, 27), Decimal("5025"), Decimal("5"))]
+    txs: list[TxRecord] = [
+        (date(2026, 1, 5), "buy", Decimal("10"), Decimal("480")),
+        (date(2026, 10, 27), "buy", Decimal("5"), Decimal("5")),   # bought at the new price
+    ]
+    splits: list[SplitRecord] = [(date(2026, 10, 27), 1, 100, False)]
+    out = dict(build_market_value_series(rows, txs, splits))
+    # (10 × 100) + 5: the units bought that day are not multiplied.
+    assert out[date(2026, 10, 27)] == 5025.0
+
+
+def test_build_market_value_series_split_without_trades_keeps_amounts():
+    """A split alone means nothing: with no ledger the stored amounts stand."""
+    rows: list[ValueRecord] = [(date(2026, 1, 1), Decimal("500"), Decimal("5"))]
+    out = build_market_value_series(rows, [], [(date(2026, 1, 2), 1, 100, False)])
+    assert out == [(date(2026, 1, 1), 500.0)]
 
 
 @pytest_asyncio.fixture
@@ -146,6 +245,45 @@ async def test_create_asset(session: AsyncSession, test_user: User, test_workspa
 
 
 @pytest.mark.asyncio
+async def test_display_name_is_user_owned_and_can_be_cleared(
+    session: AsyncSession, test_user: User, test_workspace
+):
+    created = await asset_service.create_asset(
+        session,
+        test_workspace.id,
+        test_user.id,
+        AssetCreate(
+            name="CDB - BANCO BTG PACTUAL S.A.",
+            display_name="  Reserve until 2028  ",
+            type="investment",
+            currency="BRL",
+        ),
+    )
+    assert created.name == "CDB - BANCO BTG PACTUAL S.A."
+    assert created.display_name == "Reserve until 2028"
+
+    updated = await asset_service.update_asset(
+        session,
+        created.id,
+        test_workspace.id,
+        test_user.id,
+        AssetUpdate(display_name="Emergency reserve"),
+    )
+    assert updated is not None
+    assert updated.display_name == "Emergency reserve"
+
+    cleared = await asset_service.update_asset(
+        session,
+        created.id,
+        test_workspace.id,
+        test_user.id,
+        AssetUpdate(display_name="   "),
+    )
+    assert cleared is not None
+    assert cleared.display_name is None
+
+
+@pytest.mark.asyncio
 async def test_create_asset_with_initial_value(session: AsyncSession, test_user: User, test_workspace):
     data = AssetCreate(
         name="Watch", type="valuable", currency="BRL",
@@ -156,6 +294,57 @@ async def test_create_asset_with_initial_value(session: AsyncSession, test_user:
     assert result.current_value == 15000.0
     assert result.gain_loss == 3000.0
     assert result.value_count == 1
+
+
+@pytest.mark.asyncio
+async def test_create_asset_recovers_from_concurrent_external_id_conflict(monkeypatch):
+    workspace_id = uuid.uuid4()
+    user_id = uuid.uuid4()
+    existing_asset = Mock(id=uuid.uuid4())
+    missing_result = Mock()
+    missing_result.scalar_one_or_none.return_value = None
+    existing_result = Mock()
+    existing_result.scalar_one_or_none.return_value = existing_asset
+
+    session = Mock(spec=AsyncSession)
+    results = iter([missing_result, existing_result])
+
+    async def execute_scoped_lookup(statement):
+        statement_text = str(statement)
+        assert "assets.workspace_id" in statement_text
+        assert "assets.source" in statement_text
+        assert "assets.external_id" in statement_text
+        bound_values = set(statement.compile().params.values())
+        assert workspace_id in bound_values
+        assert "manual" in bound_values
+        assert "external-asset-1" in bound_values
+        return next(results)
+
+    session.execute = AsyncMock(side_effect=execute_scoped_lookup)
+    session.flush = AsyncMock(
+        side_effect=IntegrityError("INSERT INTO assets", {}, Exception("duplicate"))
+    )
+    session.rollback = AsyncMock()
+    session.add = Mock()
+    expected = Mock()
+    get_asset = AsyncMock(return_value=expected)
+    monkeypatch.setattr(asset_service, "get_asset", get_asset)
+
+    result = await asset_service.create_asset(
+        session,
+        workspace_id,
+        user_id,
+        AssetCreate(
+            name="External holding",
+            type="investment",
+            currency="USD",
+            external_id="external-asset-1",
+        ),
+    )
+
+    assert result is expected
+    session.rollback.assert_awaited_once()
+    get_asset.assert_awaited_once_with(session, existing_asset.id, workspace_id)
 
 
 @pytest.mark.asyncio
@@ -313,6 +502,96 @@ async def test_get_asset_value_trend(session: AsyncSession, test_user: User, tes
     assert trend is not None
     assert len(trend) == 3
     assert trend[0]["date"] <= trend[1]["date"]  # ordered by date asc
+
+
+@pytest.mark.asyncio
+async def test_value_series_apply_a_recorded_split(
+    session: AsyncSession, test_user: User, test_workspace
+):
+    """The single-asset trend, the portfolio trend and the as-of totals all load
+    the ledger themselves; a split row read as a sell of 0 would leave the 10 units
+    in place and show the holding collapsing from 5,000 to 50."""
+    asset = Asset(
+        id=uuid.uuid4(), user_id=test_user.id, name="Apple", type="stock", currency="BRL",
+        valuation_method="market_price", ticker="AAPL", units=Decimal("1000"), position=0,
+    )
+    session.add(asset)
+    await session.flush()
+    session.add_all([
+        AssetTransaction(
+            asset_id=asset.id, workspace_id=test_workspace.id, kind="buy",
+            quantity=Decimal("10"), price=Decimal("480"), fee=Decimal("0"), date=date(2026, 1, 5),
+        ),
+        AssetTransaction(
+            asset_id=asset.id, workspace_id=test_workspace.id, kind="split",
+            quantity=Decimal("0"), price=Decimal("0"), fee=Decimal("0"),
+            old_units=1, new_units=100, date=date(2026, 10, 27),
+        ),
+        AssetValue(asset_id=asset.id, amount=Decimal("5000"), price=Decimal("500"),
+                   date=date(2026, 10, 26), source="sync"),
+        AssetValue(asset_id=asset.id, amount=Decimal("5000"), price=Decimal("5"),
+                   date=date(2026, 10, 27), source="sync"),
+        AssetValue(asset_id=asset.id, amount=Decimal("5100"), price=Decimal("5.1"),
+                   date=date(2026, 10, 28), source="sync"),
+    ])
+    await session.commit()
+
+    trend = await asset_service.get_asset_value_trend(session, asset.id, test_workspace.id)
+    assert trend is not None
+    by_date = {point["date"]: point["amount"] for point in trend}
+    assert by_date["2026-10-26"] == 5000.0
+    assert by_date["2026-10-27"] == 5000.0
+    assert by_date["2026-10-28"] == pytest.approx(5100.0)
+
+    portfolio = await get_portfolio_trend(session, test_workspace.id, test_user.id)
+    on_split_day = next(row for row in portfolio["trend"] if row["date"] == "2026-10-27")
+    assert on_split_day[str(asset.id)] == 5000.0
+    assert portfolio["total"] == pytest.approx(5100.0)
+
+    totals, _ = await asset_service.get_asset_values_at(
+        session, test_workspace.id, as_of_date=date(2026, 10, 27), by_workspace=True,
+    )
+    assert totals["BRL"] == 5000.0
+    totals, _ = await asset_service.get_asset_values_at(
+        session, test_workspace.id, as_of_date=date(2026, 10, 26), by_workspace=True,
+    )
+    assert totals["BRL"] == 5000.0  # before the split: 10 × 500
+
+
+@pytest.mark.asyncio
+async def test_as_of_value_does_not_depend_on_where_the_ledger_is_cut(
+    session: AsyncSession, test_user: User, test_workspace
+):
+    """A stored value that predates the first trade (#1643): a snapshot taken
+    before the trade must not fall back to the stored amount just because the
+    cut ledger is empty there; the portfolio trend replays the ledger and says 0."""
+    asset = Asset(
+        id=uuid.uuid4(), user_id=test_user.id, name="Apple", type="stock", currency="BRL",
+        valuation_method="market_price", ticker="AAPL", units=Decimal("10"), position=0,
+    )
+    session.add(asset)
+    await session.flush()
+    session.add_all([
+        AssetValue(asset_id=asset.id, amount=Decimal("1000"), price=Decimal("100"),
+                   date=date(2026, 1, 31), source="sync"),
+        AssetTransaction(
+            asset_id=asset.id, workspace_id=test_workspace.id, kind="buy",
+            quantity=Decimal("10"), price=Decimal("100"), fee=Decimal("0"), date=date(2026, 2, 15),
+        ),
+    ])
+    await session.commit()
+
+    portfolio = await get_portfolio_trend(session, test_workspace.id, test_user.id)
+    on_jan_31 = next(row for row in portfolio["trend"] if row["date"] == "2026-01-31")
+
+    totals, _ = await asset_service.get_asset_values_at(
+        session, test_workspace.id, as_of_date=date(2026, 1, 31), by_workspace=True,
+    )
+    assert totals.get("BRL", 0.0) == on_jan_31.get(str(asset.id), 0.0) == 0.0
+    totals, _ = await asset_service.get_asset_values_at(
+        session, test_workspace.id, as_of_date=date(2026, 2, 28), by_workspace=True,
+    )
+    assert totals["BRL"] == 1000.0
 
 
 @pytest.mark.asyncio
@@ -702,6 +981,13 @@ def test_next_due_date_yearly():
     assert _next_due_date(date(2025, 6, 15), "yearly") == date(2026, 6, 15)
 
 
+def test_next_due_date_yearly_from_leap_day():
+    from app.services.asset_service import _next_due_date
+    from app.tasks.asset_tasks import _next_due_date as task_next_due_date
+    assert _next_due_date(date(2024, 2, 29), "yearly") == date(2025, 2, 28)
+    assert task_next_due_date(date(2024, 2, 29), "yearly") == date(2025, 2, 28)
+
+
 def test_generate_growth_values_empty_when_future():
     """No values generated when start date is in the future."""
     from app.services.asset_service import _generate_growth_values
@@ -875,6 +1161,191 @@ async def test_portfolio_trend_with_assets(session: AsyncSession, test_user: Use
 
 
 @pytest.mark.asyncio
+async def test_portfolio_trend_total_drops_asset_sold_after_last_value(
+    session: AsyncSession, test_user: User, test_workspace,
+):
+    car = Asset(
+        id=uuid.uuid4(), user_id=test_user.id, workspace_id=test_workspace.id, name="Car",
+        type="vehicle", currency=test_user.primary_currency, valuation_method="manual",
+        purchase_date=date(2025, 1, 1), purchase_price=Decimal("30000"), position=0,
+        sell_date=date(2025, 3, 15), sell_price=Decimal("28000"),
+    )
+    session.add(car)
+    await session.commit()
+
+    result = await get_portfolio_trend(session, test_workspace.id, test_user.id)
+    assert result["total"] == 0.0
+
+
+@pytest.mark.asyncio
+async def test_portfolio_trend_keeps_scheduled_sale_out_until_its_date(
+    session: AsyncSession, test_user: User, test_workspace, monkeypatch,
+):
+    """A sale dated after today has not happened: the chart ends today, the
+    holding keeps its value and the total matches the dashboard. From the
+    sale day on, it counts 0, as in the list and the dashboard."""
+    today = date(2026, 6, 10)
+    sell_on = today + timedelta(days=5)
+    monkeypatch.setattr(asset_service, "app_today", lambda: today)
+
+    kept = Asset(
+        id=uuid.uuid4(), user_id=test_user.id, workspace_id=test_workspace.id, name="Kept",
+        type="other", currency="BRL", valuation_method="manual", position=0,
+    )
+    to_sell = Asset(
+        id=uuid.uuid4(), user_id=test_user.id, workspace_id=test_workspace.id, name="To sell",
+        type="other", currency="BRL", valuation_method="manual", position=1,
+        sell_date=sell_on, sell_price=Decimal("80"),
+    )
+    session.add_all([kept, to_sell])
+    await session.flush()
+    for asset, amount in ((kept, "100"), (to_sell, "77")):
+        session.add(AssetValue(
+            id=uuid.uuid4(), asset_id=asset.id, amount=Decimal(amount),
+            date=today - timedelta(days=3), source="manual",
+        ))
+    await session.commit()
+
+    trend = await get_portfolio_trend(session, test_workspace.id, test_user.id, primary_currency="BRL")
+    assert max(r["date"] for r in trend["trend"]) <= today.isoformat()
+    assert trend["total"] == pytest.approx(177.0)
+    _, dashboard_total = await asset_service.get_asset_values_at(
+        session, test_workspace.id, as_of_date=today, primary_currency="BRL", by_workspace=True,
+    )
+    assert trend["total"] == pytest.approx(dashboard_total)
+
+    monkeypatch.setattr(asset_service, "app_today", lambda: sell_on)
+    trend = await get_portfolio_trend(session, test_workspace.id, test_user.id, primary_currency="BRL")
+    assert trend["trend"][-1]["date"] == sell_on.isoformat()
+    assert trend["trend"][-1][str(to_sell.id)] == 0.0
+    assert trend["total"] == pytest.approx(100.0)
+
+    after = sell_on + timedelta(days=1)
+    monkeypatch.setattr(asset_service, "app_today", lambda: after)
+    trend = await get_portfolio_trend(session, test_workspace.id, test_user.id, primary_currency="BRL")
+    assert trend["trend"][-1][str(to_sell.id)] == 0.0
+    assert trend["total"] == pytest.approx(100.0)
+
+
+@pytest.mark.asyncio
+async def test_portfolio_trend_sale_after_until_stays_out_of_the_trend(
+    session: AsyncSession, test_user: User, test_workspace, monkeypatch,
+):
+    """`until` before today is the trend's last day: a sale between `until`
+    and today draws no point past `until`, and the holding keeps its value."""
+    today = date(2026, 12, 5)
+    until = today - timedelta(days=4)
+    monkeypatch.setattr(asset_service, "app_today", lambda: today)
+
+    sold = Asset(
+        id=uuid.uuid4(), user_id=test_user.id, workspace_id=test_workspace.id, name="Sold",
+        type="other", currency="BRL", valuation_method="manual", position=0,
+        sell_date=until + timedelta(days=2), sell_price=Decimal("120"),
+    )
+    session.add(sold)
+    await session.flush()
+    session.add(AssetValue(
+        id=uuid.uuid4(), asset_id=sold.id, amount=Decimal("100"),
+        date=until - timedelta(days=1), source="manual",
+    ))
+    await session.commit()
+
+    trend = await get_portfolio_trend(
+        session, test_workspace.id, test_user.id, primary_currency="BRL", until=until,
+    )
+    assert max(r["date"] for r in trend["trend"]) <= until.isoformat()
+    assert trend["trend"][-1][str(sold.id)] == pytest.approx(100.0)
+    assert trend["total"] == pytest.approx(100.0)
+
+
+@pytest.mark.asyncio
+async def test_portfolio_trend_total_leaves_out_asset_sold_today(
+    session: AsyncSession, test_user: User, test_workspace, monkeypatch,
+):
+    """On the sale day the holding is no longer held (`held_on`), so the
+    card's Total matches the list and the dashboard on every day, the sale
+    day included."""
+    today = date(2026, 12, 5)
+    monkeypatch.setattr(asset_service, "app_today", lambda: today)
+
+    sales = {
+        "1000": None,
+        "2000": today - timedelta(days=1),
+        "4000": today,
+        "8000": today + timedelta(days=1),
+        "16000": today + timedelta(days=15),
+    }
+    for position, (amount, sell_on) in enumerate(sales.items()):
+        asset = Asset(
+            id=uuid.uuid4(), user_id=test_user.id, workspace_id=test_workspace.id,
+            name=f"Held {amount}", type="other", currency="BRL", valuation_method="manual",
+            position=position, sell_date=sell_on,
+            sell_price=Decimal(amount) if sell_on is not None else None,
+        )
+        session.add(asset)
+        await session.flush()
+        session.add(AssetValue(
+            id=uuid.uuid4(), asset_id=asset.id, amount=Decimal(amount),
+            date=today - timedelta(days=10), source="manual",
+        ))
+    await session.commit()
+
+    trend = await get_portfolio_trend(session, test_workspace.id, test_user.id, primary_currency="BRL")
+    _, listed = await asset_service.get_asset_values_at(
+        session, test_workspace.id, primary_currency="BRL", by_workspace=True,
+    )
+    assert listed == pytest.approx(25000.0)
+    assert trend["trend"][-1]["date"] == today.isoformat()
+    assert trend["total"] == pytest.approx(listed)
+
+    rows = {r["date"]: r["_total"] for r in trend["trend"]}
+    for d in (today - timedelta(days=1), today):
+        _, on_day = await asset_service.get_asset_values_at(
+            session, test_workspace.id, as_of_date=d, primary_currency="BRL", by_workspace=True,
+        )
+        assert rows[d.isoformat()] == pytest.approx(on_day)
+
+
+@pytest.mark.asyncio
+async def test_portfolio_trend_keeps_sale_day_when_its_only_value_was_that_day(
+    session: AsyncSession, test_user: User, test_workspace, monkeypatch,
+):
+    """A holding valued only on its sale day leaves no value in the chart,
+    but that day still gets a point: the holdings still held are converted at
+    its rate (USD 100 at 6.0 = BRL 600, not 500 from the earlier rate)."""
+    early, sale = date(2026, 3, 2), date(2026, 3, 9)
+    monkeypatch.setattr(asset_service, "app_today", lambda: date(2026, 3, 20))
+    for fx_date, fx_rate in [(early, "5.0"), (sale, "6.0")]:
+        session.add(FxRate(
+            id=uuid.uuid4(), base_currency="USD", quote_currency="BRL",
+            date=fx_date, rate=Decimal(fx_rate), source="test",
+        ))
+    held = Asset(
+        id=uuid.uuid4(), user_id=test_user.id, workspace_id=test_workspace.id,
+        name="Stock", type="investment", currency="USD", valuation_method="manual", position=0,
+    )
+    sold = Asset(
+        id=uuid.uuid4(), user_id=test_user.id, workspace_id=test_workspace.id,
+        name="Car", type="vehicle", currency="BRL", valuation_method="manual", position=1,
+        sell_date=sale, sell_price=Decimal("300"),
+    )
+    session.add_all([held, sold])
+    await session.flush()
+    session.add_all([
+        AssetValue(id=uuid.uuid4(), asset_id=held.id, amount=Decimal("100"), date=early, source="manual"),
+        AssetValue(id=uuid.uuid4(), asset_id=sold.id, amount=Decimal("300"), date=sale, source="manual"),
+    ])
+    await session.commit()
+
+    trend = await get_portfolio_trend(session, test_workspace.id, test_user.id, primary_currency="BRL")
+
+    last = trend["trend"][-1]
+    assert last["date"] == sale.isoformat()
+    assert last[str(sold.id)] == 0.0
+    assert trend["total"] == pytest.approx(600.0)
+
+
+@pytest.mark.asyncio
 async def test_portfolio_trend_total_consistent_with_get_asset_values_at(
     session: AsyncSession, test_user: User, test_workspace,
 ):
@@ -942,6 +1413,47 @@ async def test_portfolio_trend_total_consistent_with_get_asset_values_at(
 
 
 @pytest.mark.asyncio
+async def test_values_at_past_date_counts_asset_sold_later(
+    session: AsyncSession, test_user: User, test_workspace
+):
+    """An asset sold after `as_of_date` was still held on it; the live view
+    and dates from the sale on leave it out."""
+    sold = Asset(
+        id=uuid.uuid4(), user_id=test_user.id, workspace_id=test_workspace.id,
+        name="Sold Car", type="vehicle", currency="BRL", valuation_method="manual",
+        purchase_date=date(2025, 1, 10), purchase_price=Decimal("30000"),
+        sell_date=date(2025, 3, 15), sell_price=Decimal("28000"),
+    )
+    session.add(sold)
+    await session.flush()
+    session.add(AssetValue(
+        id=uuid.uuid4(), asset_id=sold.id,
+        amount=Decimal("29000"), date=date(2025, 2, 1), source="manual",
+    ))
+    await session.commit()
+
+    totals, primary = await asset_service.get_asset_values_at(
+        session, test_workspace.id, as_of_date=date(2025, 2, 28),
+        primary_currency="BRL", by_workspace=True,
+    )
+    assert totals == {"BRL": 29000.0}
+    assert primary == pytest.approx(29000.0)
+
+    for as_of in (date(2025, 3, 15), date(2025, 3, 31), None):
+        totals, primary = await asset_service.get_asset_values_at(
+            session, test_workspace.id, as_of_date=as_of,
+            primary_currency="BRL", by_workspace=True,
+        )
+        assert totals == {}
+        assert primary == 0.0
+
+    # The portfolio chart already counts it on that date.
+    trend = await get_portfolio_trend(session, test_workspace.id, test_user.id)
+    feb = next(r for r in trend["trend"] if r["date"] == "2025-02-01")
+    assert feb["_total"] == pytest.approx(29000.0)
+
+
+@pytest.mark.asyncio
 async def test_get_assets_include_archived(session: AsyncSession, test_user: User, test_workspace):
     await asset_service.create_asset(
         session, test_workspace.id, test_user.id, AssetCreate(name="A1", type="other", currency="BRL"),
@@ -968,3 +1480,172 @@ async def test_get_assets_excludes_archived_by_default(session: AsyncSession, te
     names = [a.name for a in assets]
     assert "Visible" in names
     assert "Archived" not in names
+
+
+@pytest.mark.asyncio
+async def test_portfolio_trend_total_keeps_sub_cent_foreign_assets(
+    session: AsyncSession, test_user: User, test_workspace,
+):
+    """Low-priced foreign-currency holdings must add up in the trend total.
+
+    Three coins at 0.001 USD convert to 0.005 BRL each. Rounding every
+    holding to two decimals before summing lost them; summing first in
+    Decimal gives 0.015, shown as 0.02. A float sum would round it to 0.01.
+    """
+    today = date.today()
+    session.add(FxRate(
+        id=uuid.uuid4(), base_currency="USD", quote_currency="BRL",
+        date=today, rate=Decimal("5.0"), source="test",
+    ))
+    for i in range(3):
+        coin = Asset(
+            id=uuid.uuid4(), user_id=test_user.id, name=f"Coin {i}",
+            type="investment", currency="USD", valuation_method="market_price",
+            units=Decimal("1"), last_price=Decimal("0.001"), position=i,
+        )
+        session.add(coin)
+        await session.flush()
+        session.add(AssetValue(
+            id=uuid.uuid4(), asset_id=coin.id,
+            amount=Decimal("0.001"), date=today, source="sync",
+        ))
+    await session.commit()
+
+    result = await get_portfolio_trend(session, test_workspace.id, test_user.id)
+
+    assert result["trend"][-1]["_total"] == pytest.approx(0.02)
+    assert result["total"] == pytest.approx(0.02)
+@pytest.mark.asyncio
+async def test_portfolio_trend_excludes_assets_without_fx_rate(
+    session: AsyncSession, test_user: User, test_workspace,
+):
+    """issue #574: an asset whose currency has no resolvable FX rate cannot
+    be expressed in the user's primary currency, so it is excluded from the
+    chart series and the total instead of being summed at a fake 1:1 rate.
+    The BRL asset (the test user's primary currency) still appears and
+    defines the total."""
+    today = date.today()
+    session.add(FxRate(
+        id=uuid.uuid4(), base_currency="USD", quote_currency="BRL",
+        date=today, rate=Decimal("5.0"), source="test",
+    ))
+    brl_asset = Asset(
+        id=uuid.uuid4(), user_id=test_user.id, name="House",
+        type="real_estate", currency="BRL", valuation_method="manual",
+        purchase_date=today - timedelta(days=1), purchase_price=Decimal("1000"),
+        position=0,
+    )
+    session.add(brl_asset)
+    await session.flush()
+    session.add(AssetValue(
+        id=uuid.uuid4(), asset_id=brl_asset.id,
+        amount=Decimal("1000"), date=today, source="manual",
+    ))
+    gbp_asset = Asset(
+        id=uuid.uuid4(), user_id=test_user.id, name="Cash",
+        type="cash", currency="GBP", valuation_method="manual",
+        purchase_date=today, purchase_price=Decimal("500"), position=1,
+    )
+    session.add(gbp_asset)
+    await session.flush()
+    session.add(AssetValue(
+        id=uuid.uuid4(), asset_id=gbp_asset.id,
+        amount=Decimal("500"), date=today, source="manual",
+    ))
+    await session.commit()
+
+    result = await get_portfolio_trend(session, test_workspace.id, test_user.id)
+
+    # Only the BRL asset is in the chart; the 500 GBP is not summed at 1:1.
+    assert [a["id"] for a in result["assets"]] == [str(brl_asset.id)]
+    assert str(gbp_asset.id) not in result["trend"][-1]
+    assert result["total"] == pytest.approx(1000.0)
+
+
+@pytest.mark.asyncio
+async def test_portfolio_trend_checks_each_missing_currency_once(
+    session: AsyncSession, test_user: User, test_workspace, monkeypatch,
+):
+    """issue #574: a missing rate can trigger a provider sync, so several
+    assets in the same unconvertible currency must cost one lookup, not
+    one per asset."""
+    import app.services.asset_service as svc
+
+    today = date.today()
+    for position in range(3):
+        asset = Asset(
+            id=uuid.uuid4(), user_id=test_user.id, name=f"Cash {position}",
+            type="cash", currency="GBP", valuation_method="manual",
+            purchase_date=today, purchase_price=Decimal("100"), position=position,
+        )
+        session.add(asset)
+        await session.flush()
+        session.add(AssetValue(
+            id=uuid.uuid4(), asset_id=asset.id,
+            amount=Decimal("100"), date=today, source="manual",
+        ))
+    await session.commit()
+
+    calls: list[tuple[str, str]] = []
+
+    async def fake_has_rate(_session, from_currency, to_currency, *args, **kwargs):
+        calls.append((from_currency, to_currency))
+        return False
+
+    monkeypatch.setattr(svc, "has_rate", fake_has_rate)
+
+    result = await get_portfolio_trend(session, test_workspace.id, test_user.id)
+
+    assert result["total"] == 0.0
+    assert calls == [("GBP", "BRL")]
+
+
+@pytest.mark.asyncio
+async def test_growth_rule_task_starts_at_growth_start_date(session: AsyncSession, test_user: User):
+    """A value recorded before growth_start_date accrues nothing before it."""
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock, patch
+    from zoneinfo import ZoneInfo
+
+    from sqlalchemy import select
+
+    from app.tasks import asset_tasks
+
+    today = date.today()
+    start = today - timedelta(days=3)
+    asset = Asset(
+        id=uuid.uuid4(),
+        user_id=test_user.id,
+        name="Late start",
+        type="investment",
+        currency="BRL",
+        valuation_method="growth_rule",
+        growth_type="absolute",
+        growth_rate=Decimal("1"),
+        growth_frequency="daily",
+        growth_start_date=start,
+    )
+    session.add(asset)
+    await session.flush()
+    session.add(AssetValue(
+        id=uuid.uuid4(), asset_id=asset.id, amount=Decimal("100"),
+        date=today - timedelta(days=10), source="manual",
+    ))
+    await session.commit()
+
+    @asynccontextmanager
+    async def _session():
+        yield session
+
+    with patch.object(asset_tasks, "_make_session_maker", return_value=(AsyncMock(), _session)), \
+         patch.object(asset_tasks, "get_timezone", new=AsyncMock(return_value=ZoneInfo("UTC"))), \
+         patch.object(asset_tasks, "get_workspace_timezone", new=AsyncMock(return_value=ZoneInfo("UTC"))), \
+         patch.object(asset_tasks, "today_in", return_value=today):
+        assert await asset_tasks._apply_growth_rules() == 3
+
+    rows = (await session.execute(
+        select(AssetValue).where(AssetValue.asset_id == asset.id, AssetValue.source == "rule")
+        .order_by(AssetValue.date)
+    )).scalars().all()
+    assert [r.date for r in rows] == [start + timedelta(days=i) for i in (1, 2, 3)]
+    assert [r.amount for r in rows] == [Decimal("101"), Decimal("102"), Decimal("103")]

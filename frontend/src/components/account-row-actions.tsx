@@ -76,7 +76,10 @@ function DesktopAccountActions({ actions, deletePending }: {
   deletePending: boolean
 }) {
   return (
-    <div className="ml-2 hidden items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100 sm:flex">
+    // Always visible, like the row actions on payees, categories and rules.
+    // Hiding them until hover made them undiscoverable and unreachable by
+    // keyboard-only navigation.
+    <div className="ms-2 hidden items-center gap-1 sm:flex">
       {actions.map((action) => (
         <DesktopActionButton key={action.label} action={action} deletePending={deletePending} />
       ))}
@@ -109,7 +112,7 @@ function MobileAccountActions({ accountName, actions, deletePending }: {
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <button type="button" className="ml-1 rounded-md p-2 text-muted-foreground hover:bg-muted hover:text-foreground sm:hidden" aria-label={`${t('common.more')}: ${accountName}`}>
+        <button type="button" className="ms-1 rounded-md p-2 text-muted-foreground hover:bg-muted hover:text-foreground sm:hidden" aria-label={`${t('common.more')}: ${accountName}`}>
           <MoreHorizontal size={16} />
         </button>
       </DropdownMenuTrigger>

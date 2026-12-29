@@ -9,9 +9,10 @@ Both sides share AGENTS_MCP_JWT_SECRET. We test that:
 
 import time
 import uuid
+from datetime import datetime
 
+import jwt
 import pytest
-from jose import jwt
 from starlette.requests import Request
 
 from app.agents.config import get_agent_settings
@@ -62,13 +63,30 @@ def test_wrong_secret_rejected():
             "iat": int(time.time()),
             "exp": int(time.time()) + 60,
         },
-        "totally-different-secret",
+        "totally-different-secret-of-32-bytes",
         algorithm=JWT_ALGO,
     )
 
     with pytest.raises(HTTPException) as exc:
         _ = verify_request(_req_bearer(bogus))
     assert exc.value.status_code == 401
+
+
+def test_token_minted_on_a_clock_slightly_ahead_is_accepted():
+    """The backend mints `iat` on its own clock; a few seconds of skew with
+    the MCP server must not refuse every fresh token."""
+    from mcp_server.auth import verify_request
+
+    s = get_agent_settings()
+    user_id = uuid.uuid4()
+    now = int(time.time())
+    ahead = jwt.encode(
+        {"sub": str(user_id), "iss": JWT_ISSUER, "aud": JWT_AUDIENCE, "iat": now + 5, "exp": now + 600},
+        s.mcp_jwt_secret,
+        algorithm=JWT_ALGO,
+    )
+
+    assert verify_request(_req_bearer(ahead)).user_id == user_id
 
 
 def test_expired_token_rejected():
@@ -94,16 +112,30 @@ def test_expired_token_rejected():
     assert exc.value.status_code == 401
 
 
-def test_short_ttl_respected():
-    """Mint with ttl_seconds=1, sleep 2, verify rejection."""
+def test_short_ttl_respected(monkeypatch):
+    """A one-second token verifies before expiry and is rejected afterward."""
     from fastapi import HTTPException
     from mcp_server.auth import verify_request
 
-    token = mint_token(user_id=uuid.uuid4(), ttl_seconds=1)
-    time.sleep(2.1)
+    user_id = uuid.uuid4()
+    token = mint_token(user_id=user_id, ttl_seconds=1)
+    claims = jwt.decode(token, options={"verify_signature": False})
+    assert claims["exp"] - claims["iat"] == 1
+    now = claims["iat"]
 
-    with pytest.raises(HTTPException):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromtimestamp(now, tz)
+
+    monkeypatch.setattr(jwt.api_jwt, "datetime", Clock)
+    assert verify_request(_req_bearer(token)).user_id == user_id
+
+    now += 2
+    with pytest.raises(HTTPException) as exc:
         _ = verify_request(_req_bearer(token))
+    assert exc.value.status_code == 401
+    assert "expired" in exc.value.detail
 
 
 def test_optional_conv_id_is_truly_optional():

@@ -5,6 +5,12 @@ x-local-backend: &local-backend
   build: ./backend
 
 services:
+  migrate:
+    <<: *local-backend
+  plugins-runner:
+    <<: *local-backend
+  plugins-egress:
+    <<: *local-backend
   backend:
     <<: *local-backend
   celery-worker:

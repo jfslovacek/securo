@@ -7,48 +7,44 @@ from sqlalchemy.orm import selectinload
 
 from app.models.category import Category
 from app.models.category_group import CategoryGroup
+from app.models.rule import Rule
 from app.schemas.category_group import CategoryGroupCreate, CategoryGroupUpdate
+from app.services.category_defaults import DEFAULT_GROUPS, localized_name
+from app.services.rule_engine import conditions_reference_id
 
 
 class CategoryGroupVisibilityError(ValueError):
     """Raised when visibility is changed for a user-created category group."""
 
 
-# Language-keyed translations for default groups
-# Keys are internal identifiers, values are {lang: display_name}
-DEFAULT_GROUPS_I18N = {
-    "housing":   {"ru": "Жильё", "uk": "Житло", "de": "Wohnen", "fr": "Logement", "it": "Casa", "pl": "Mieszkanie", "es": "Alojamiento", "en": "Housing",       "pt-BR": "Moradia",         "pt-PT": "Habitação",       "icon": "house",            "color": "#8B5CF6", "position": 0},
-    "food":      {"ru": "Еда и рестораны", "uk": "Їжа та ресторани", "de": "Essen & Trinken", "fr": "Alimentation & Restaurants", "it": "Cibo e Ristoranti", "pl": "Jedzenie", "es": "Comida y Cena", "en": "Food & Dining", "pt-BR": "Alimentação",     "pt-PT": "Alimentação",     "icon": "utensils-crossed", "color": "#F59E0B", "position": 1},
-    "transport":  {"ru": "Транспорт", "uk": "Транспорт", "de": "Transport", "fr": "Transport", "it": "Trasporti", "pl": "Transport", "es": "Transporte",     "en": "Transport",     "pt-BR": "Transporte",      "pt-PT": "Transportes",     "icon": "car",              "color": "#3B82F6", "position": 2},
-    "lifestyle": {"ru": "Образ жизни", "uk": "Спосіб життя", "de": "Lifestyle", "fr": "Style de vie", "it": "Stile di Vita", "pl": "Styl życia", "es": "Estilo de Vida", "en": "Lifestyle",     "pt-BR": "Estilo de Vida",  "pt-PT": "Estilo de Vida",  "icon": "sparkles",         "color": "#EC4899", "position": 3},
-    "income":    {"ru": "Доходы", "uk": "Доходи", "de": "Einkommen", "fr": "Revenus", "it": "Entrate", "pl": "Przychody", "es": "Ingresos",        "en": "Income",        "pt-BR": "Renda",           "pt-PT": "Rendimentos",     "icon": "trending-up",      "color": "#16A34A", "position": 5},
-    "other":     {"ru": "Другое", "uk": "Інше", "de": "Sonstiges", "fr": "Autres", "it": "Altro", "pl": "Inne", "es": "Otros",            "en": "Other",         "pt-BR": "Outros",          "pt-PT": "Outros",          "icon": "circle-help",      "color": "#64748B", "position": 4},
-}
+class CategoryGroupInUseError(ValueError):
+    """Raised when deleting a category group that is still referenced by rules."""
 
-# Maps category internal key -> group internal key
-CATEGORY_TO_GROUP = {
-    "housing": "housing",
-    "food": "food",
-    "groceries": "food",
-    "transport": "transport",
-    "health": "lifestyle",
-    "leisure": "lifestyle",
-    "education": "lifestyle",
-    "subscriptions": "other",
-    "salary": "income",
-    "shopping": "other",
-    "donations": "other",
-    "personal_care": "lifestyle",
-    "taxes": "other",
-    "transfers": "other",
-    "investments": "other",
-    "other": "other",
-}
+
+async def get_rules_referencing_category_group(
+    session: AsyncSession,
+    workspace_id: uuid.UUID,
+    group_id: uuid.UUID,
+    *,
+    include_inactive: bool = True,
+) -> list[Rule]:
+    """Rules whose top-level or nested `category_group_id` conditions reference this group."""
+    filters = [Rule.workspace_id == workspace_id]
+    if not include_inactive:
+        filters.append(Rule.is_active.is_(True))
+    result = await session.execute(
+        select(Rule).where(*filters).order_by(Rule.priority, Rule.id)
+    )
+    return [
+        rule
+        for rule in result.scalars().all()
+        if conditions_reference_id(rule.conditions, "category_group_id", group_id)
+    ]
 
 
 def _resolve_group_name(key: str, lang: str) -> str:
-    entry = DEFAULT_GROUPS_I18N.get(key, {})
-    return str(entry.get(lang, entry.get("en", key)))
+    entry = DEFAULT_GROUPS.get(key)
+    return localized_name(entry, lang) if entry else key
 
 
 async def create_default_groups(
@@ -59,8 +55,8 @@ async def create_default_groups(
 ) -> dict[str, CategoryGroup]:
     """Create default category groups for a user. Returns dict of internal_key -> group. Uses flush (not commit)."""
     groups = {}
-    for key, data in DEFAULT_GROUPS_I18N.items():
-        name = data.get(lang, data.get("en", key))
+    for key, data in DEFAULT_GROUPS.items():
+        name = localized_name(data, lang)
         group = CategoryGroup(
             user_id=user_id,
             workspace_id=workspace_id,
@@ -69,6 +65,7 @@ async def create_default_groups(
             color=data["color"],
             position=data["position"],
             is_system=True,
+            source_key=key,
         )
         session.add(group)
         groups[key] = group
@@ -143,12 +140,23 @@ async def update_group(
 
 async def delete_group(session: AsyncSession, group_id: uuid.UUID, workspace_id: uuid.UUID) -> bool:
     group = await get_group(session, group_id, workspace_id)
-    if not group or group.is_system:
+    if not group:
         return False
+
+    referencing_rules = await get_rules_referencing_category_group(
+        session, workspace_id, group_id, include_inactive=True
+    )
+    if referencing_rules:
+        raise CategoryGroupInUseError(
+            "Category group is still referenced by rules and cannot be deleted. "
+            "Update or remove those rules first."
+        )
 
     # Unlink children before deleting
     await session.execute(
-        update(Category).where(Category.group_id == group_id).values(group_id=None)
+        update(Category)
+        .where(Category.workspace_id == workspace_id, Category.group_id == group_id)
+        .values(group_id=None)
     )
 
     await session.delete(group)
