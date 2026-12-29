@@ -77,6 +77,10 @@ docker compose -f docker-compose.prod.yml -f docker-compose.local.yml exec front
 Agent queries can use six tool rounds, followed by one tool-free response to
 summarize the collected results and explain any remaining gaps.
 
+### Review Amazon purchases from two accounts
+
+The optional [Amazon receipt reader](docs/amazon-receipts.md) pulls order confirmations from two IMAP mailboxes and links possible card charges in Securo. It can run hourly on your own computer. Review the item details and keyword suggestions before categorizing or splitting a charge.
+
 ## Features
 
 - Multi-account management with running balances
